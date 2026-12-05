@@ -3,10 +3,15 @@ from flask_cors import CORS
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import func, delete
 import os
+import hmac
 from datetime import datetime, UTC, timedelta
 from time import sleep
 
 CUTOFF_TIME = 14 #days
+
+#Shared secret that the in-game script must send in the X-API-Key header to be allowed to write.
+#Set it as an environment variable on the host, never in the code.
+UPDATE_API_KEY = (os.getenv("UPDATE_API_KEY") or "").strip()
 
 app = Flask(__name__)
 CORS(app)
@@ -74,7 +79,7 @@ def boolean_mapper(input_value, if_true_convert_to, if_false_convert_to):
     elif input_value in possible_false_values:
         return if_false_convert_to
     else:
-        raise ValueError("Input value must be part of ['true','1'] or ['false','1'] case insensitive")
+        raise ValueError("Input value must be part of ['true','1'] or ['false','0'] case insensitive")
 
 
 
@@ -82,6 +87,15 @@ def boolean_mapper(input_value, if_true_convert_to, if_false_convert_to):
 #APIs
 @app.route("/update-crafts", methods=["POST"])
 def update_crafts():
+    #Refuse everything if the server has no key configured, so a missing env var can never leave the endpoint open.
+    if not UPDATE_API_KEY:
+        return jsonify({"status":"Error", "message":"Server has no UPDATE_API_KEY configured."}), 503
+
+    provided_key = request.headers.get("X-API-Key", "").strip()
+    #compare_digest takes the same time whether the key is nearly right or completely wrong
+    if not hmac.compare_digest(provided_key.encode("utf-8"), UPDATE_API_KEY.encode("utf-8")):
+        return jsonify({"status":"Error", "message":"Missing or invalid API key."}), 401
+
     data = request.json
 
     cpus = [cpu for cpu in data if cpu.get("isBusy")==True]
@@ -89,9 +103,9 @@ def update_crafts():
     one_minute_ago = time_baseline_on_call - timedelta(minutes=1, seconds=10) #buffer 10 seconds
 
     row = Crafts.query.order_by(Crafts.id.desc()).first()
-    latest_batch_id = row.batch_id
+    latest_batch_id = row.batch_id if row is not None else None
 
-    #only really applies to the first time when the batch size is still null.
+    #applies when the table is empty (first run, or everything was purged) or the batch id is still null.
     if latest_batch_id == None:
         latest_batch_id = 0
 
@@ -184,17 +198,21 @@ def get_crafts():
     filter_statements.append(Crafts.created_time >= created_from)
 
     #filter to only take latest batch
-    try:
-        isLatest = request.args.get("latest").lower()
+    latest_arg = request.args.get("latest")
+    if latest_arg is not None:
+        try:
+            isLatest = boolean_mapper(latest_arg, True, False)
+        except ValueError:
+            return jsonify({"status":"Error", "message":"Parameter 'latest' must be one of ['true','1'] or ['false','0'] (case insensitive)."}), 400
+
         if isLatest:
             #get the latest batch id
             row = Crafts.query.order_by(Crafts.id.desc()).first()
-            latest_batch_id = row.batch_id
-            filter_statements.append(Crafts.batch_id == latest_batch_id)
-            #also make sure the craft is within 1 minute of the call (with around 10 seconds buffer)
-            filter_statements.append(Crafts.created_time >= now_utc - timedelta(minutes=1, seconds=10))
-    except:
-        pass
+            #empty table: nothing to filter on, and the query below will simply return no rows
+            if row is not None:
+                filter_statements.append(Crafts.batch_id == row.batch_id)
+                #also make sure the craft is within 1 minute of the call (with around 10 seconds buffer)
+                filter_statements.append(Crafts.created_time >= now_utc - timedelta(minutes=1, seconds=10))
 
 
     #filter and query for all

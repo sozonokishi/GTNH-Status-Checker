@@ -206,10 +206,10 @@ export default function App(){
       }
     }
 
-    addEventListener("visiblitychange", handleVisibilityBack)
+    document.addEventListener("visibilitychange", handleVisibilityBack)
     return () => {
       clearInterval(fetchCraftsInterval);
-      removeEventListener("visiblitychange", handleVisibilityBack);
+      document.removeEventListener("visibilitychange", handleVisibilityBack);
     }
   },[]);
 
