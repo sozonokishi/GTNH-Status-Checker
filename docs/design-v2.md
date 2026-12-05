@@ -1,0 +1,193 @@
+# GTNH-Status-Checker v2 design (draft)
+
+Status: **draft for owner review**, 2026-11-29; owner answers to section 11 recorded 2026-12-05. Nothing here is built yet.
+
+Hosting (as of 2026-12-05): Flask API on Render, Postgres database on Supabase, dashboard on Vercel (https://gtnh-status-checker.vercel.app/).
+Decisions already made by the owner are marked **(decided)**. Open questions are collected at the end.
+
+## 1. What v2 adds
+
+| Feature | Who can use it |
+|---|---|
+| Craft status (exists today) | Public |
+| Inventory: what is stored in the ME network | Public |
+| Request a craft from the dashboard | Logged in |
+| Cancel a running craft from the dashboard | Logged in |
+| Redesigned dashboard UI | Owner's design, not covered here |
+
+Audience: the owner and one friend. It may be released to others later, so the design avoids hard-coding "one base" where that is cheap, but builds no accounts or sign-up. **(decided)**
+
+## 2. Facts this design rests on
+
+Measured in-game with three read-only probes (2026-11-12 and 2026-11-29). Raw output: `C:\Users\User\Desktop\Project\probe_result.txt` and the results pasted in chat.
+
+- **Inventory listing:** use `getItemsInNetwork()`. Two runs gave 6745 and 6742 entries (4095 and 4091 in stock) in about 1.5 s. **Never use `allItems()`**: its count changes every pass and it throws "index out of bounds" if the script pauses mid-walk.
+- **One bad read seen:** one earlier `getItemsInNetwork()` call returned only 2456 entries with 8 in stock. It didn't happen again. The script must sanity-check each read (section 4.3).
+- **Item identity:** `name` + `damage` repeat (NBT variants), and labels repeat. Identity = `name` + `damage` + NBT `tag`. Only about 100 entries carry a tag, averaging 74 characters.
+- **Single lookups** (`getItemInNetwork(name, damage)`) work and take about 0.05 s (one game tick) each.
+- **Crafting CPUs:** 21, all unnamed (`name = ""`). `cpu.cancel()` exists (returns boolean, "attempts to cancel").
+- **Craftables:** 3627–4781 entries including fluid recipes. Each has `request(amount, prioritizePower?, cpuName?)` and `getStack()` (the docs folder wrongly says `getItemStack`). `request` returns a job with `isComputing()`, `hasFailed()`, `isCanceled()`, `isDone()`.
+- **Machine:** 64 MB RAM on the in-game computer. Memory is not a constraint. OpenComputers has no `collectgarbage`.
+
+## 3. Data flow
+
+Unchanged in shape: the in-game script pushes, the dashboard pulls. Commands travel back in the server's reply to the script's regular post. **(decided)**
+
+```
+in-game script ──POST /update-crafts (every 60 s)──▶ server ──▶ Postgres
+      ▲                                             │
+      └──── reply carries queued commands ──────────┘
+in-game script ──POST /inventory/* (every 5 min, chunked)──▶ server
+in-game script ──POST /craftables/* (every 30 min, chunked)─▶ server
+dashboard ──GET (public)──────────────▶ server
+dashboard ──POST /commands (logged in)─▶ server (queued until the script picks it up)
+```
+
+### Cadence
+
+| Data | Interval | Why |
+|---|---|---|
+| Craft status + command pickup | 60 s | As today. Command latency is therefore up to about a minute. **(decided, acceptable)** |
+| Inventory | 5 min **(decided)** | ~1.5 s to read and ~150–350 KB to send. Every minute would also work if wanted. |
+| Craftables | 30 min **(decided)** | Changes only when patterns change. Needed for the request picker. |
+
+## 4. Inventory
+
+### 4.1 What is sent
+
+Only entries with `size > 0`. Craftable-but-empty entries come from the craftables list instead.
+
+```json
+{"name": "minecraft:stone", "damage": 0, "tag": null, "label": "Stone", "size": 9090779, "craftable": false}
+```
+
+About 4100 entries, sent in chunks of 500 (roughly 40 KB each).
+
+### 4.2 Upload protocol
+
+A snapshot only replaces the current inventory once every chunk has arrived, so the dashboard never shows a half-uploaded list.
+
+1. `POST /inventory/begin` → `{"snapshot_id": 123}`
+2. `POST /inventory/chunk` with `{"snapshot_id", "seq", "items": [...]}`, repeated
+3. `POST /inventory/commit` with `{"snapshot_id", "chunks", "items"}` → the server checks the counts match, then swaps the snapshot in and deletes the previous one.
+
+Uncommitted snapshots older than 15 minutes are discarded. All three need the write key (`X-API-Key`).
+
+### 4.3 Bad-read guard
+
+Before uploading, the script compares the in-stock count with the last successful upload. If it dropped by more than 50 %, it waits 10 s, re-reads once, and if it is still low it skips this cycle and reports `inventory_skipped` in its next craft post. The server also refuses a commit that drops more than 50 % unless the script sends `"force": true` after three skipped cycles in a row (so a genuine big withdrawal still lands eventually).
+
+### 4.4 Storage
+
+Current inventory only, no history. **(decided)** About 4100 rows, replaced every 5 minutes.
+
+`inventory_items`: `id`, `base_id`, `snapshot_id`, `item_key` (`name:damage:sha1(tag)`), `name`, `damage`, `tag`, `label`, `size` (bigint: amounts already exceed 141 million), `craftable`.
+`inventory_snapshots`: `id`, `base_id`, `started_at`, `committed_at`, `item_count`, `is_current`.
+
+### 4.5 Read API (public)
+
+`GET /inventory?search=<text>&page=<n>&page_size=<n>&sort=label|size` → `{"updated_at", "total", "items": [...]}`. Search matches label and name, case-insensitive.
+
+## 5. Craftables
+
+Same chunked upload as inventory (`/craftables/begin|chunk|commit`), replacing the whole list. Stored per entry: `item_key`, `name`, `damage`, `tag`, `label`, `kind` (`item` or `fluid`). Public read: `GET /craftables?search=`. This is what the request picker searches.
+
+## 6. Login (for request and cancel)
+
+**(decided)** One shared control key, no accounts, no registration. Everything else stays public.
+
+- `CONTROL_API_KEY`: 64 random characters, set on the server, separate from the in-game write key. **(decided)**
+- `POST /login` with the key → a signed token valid for 7 days, which the dashboard keeps and sends as `Authorization: Bearer <token>`. Changing `CONTROL_API_KEY` or the signing secret invalidates every token.
+- **Rate limit (decided):** after 5 failed attempts from one address, that address waits 60 s. Counted in server memory only, never stored (resets on restart), per address so a stranger can't lock the owner out.
+- Stores no personal information. **(decided)**
+
+A bearer token rather than a cookie because the dashboard (Vercel) and API (Render) are on different origins, where cookies need extra cross-site settings. **(decided, follows from hosting)** CORS for `/login` and `/commands` is limited to the dashboard's origin; the public GET endpoints stay open.
+
+## 7. Commands (request and cancel)
+
+### 7.1 Lifecycle
+
+```
+queued ──(sent in a reply)──▶ sent ──(script reports)──▶ done | failed
+   │                            │
+   └──── not picked up in 10 min ┴──▶ expired
+```
+
+`commands`: `id`, `base_id`, `kind` (`request` | `cancel`), `payload` (JSON), `status`, `created_at`, `sent_at`, `finished_at`, `result` (short text from the game). No user identity, no IP. **(decided)** Not exposed publicly. **(decided)**
+
+### 7.2 Delivery
+
+- The server includes every `queued` or `sent`-but-unreported command in its reply to `/update-crafts`: `{"status": "Success", "commands": [{"id", "kind", "payload"}]}`.
+- The script reports results in its next post: `"command_results": [{"id", "ok", "message"}]`.
+- A command is resent until reported, like TCP. **(decided)**
+
+### 7.3 Never running a command twice
+
+Resending means the script can receive the same command again. Running a request twice would start two crafts, so:
+
+1. The script keeps a file of command ids it has started (`/home/craft_commands.done`).
+2. Before executing, it appends the id to that file. Only then does it call `request` or `cancel`.
+3. If an id is already in the file, it doesn't execute again; it just reports the stored result (or "started, result unknown" if the game restarted mid-command).
+
+Writing the id first means a crash can lose a command, but never run it twice. Losing one is the safe failure for this project.
+
+### 7.4 Request
+
+Payload: `{"item_key", "name", "damage", "tag", "amount"}`. The script finds the craftable by name/damage/tag, calls `request(amount)`, waits up to 10 s for `isComputing()` to clear, and reports `done` (craft started), or `failed` with the reason (`hasFailed()`, recipe not found, amount invalid).
+
+**(decided 2026-12-05)** No cap for now, but the server reads an optional `MAX_REQUEST_AMOUNT` setting (environment variable). Unset means no cap; set means requests above it are refused with a clear message. The owner will decide later whether to set it.
+
+### 7.5 Cancel
+
+**(decided 2026-11-29)** The owner will give every crafting CPU a unique name in-game, and cancel targets a CPU by name.
+
+Why not by position: a CPU probe on 2026-11-29 found `getCpus()` order stable over 10 seconds, but the order had changed since 2026-11-12 (the 1 GB CPU moved from position 1 to 18, and the count went from 21 to 22). Metadata can't substitute either: only 8 of 22 CPUs are distinguishable by storage and co-processor count.
+
+Payload: `{"cpu_name", "expected_output": {"label", "name"}}`. Before cancelling, the script re-reads `getCpus()` and refuses with a reason if:
+- no CPU has that name, or more than one does;
+- that CPU is not busy;
+- it is now crafting something other than `expected_output` (the craft finished and another started in between).
+
+The craft-status payload gains `cpu_name` so the dashboard knows which CPU each craft is on. A busy CPU with an empty or duplicate name is shown with cancel disabled and a note to name it in-game.
+
+Confirmed on 2026-11-29: `finalOutput()` returns the output (label, size, name, damage) on a busy CPU, so the "still crafting the same thing" check works. Each CPU method call takes about 0.05 s (one tick).
+
+**Efficiency fix for the craft-status script (phase 1):** it currently calls four methods on every CPU, busy or not: about 88 calls, roughly 4.4 s per cycle with 22 CPUs. The free `busy` field from `getCpus()` lets it skip idle CPUs, so only busy ones cost calls.
+
+Named CPUs also make `request(amount, nil, cpuName)` usable, so a request could target a specific CPU later. Not planned for now.
+
+## 8. Base identifier
+
+Every new table gets `base_id` (default 1). There is one base today and no way to add another; this only avoids a migration if the project is ever opened to others. Adding `base_id` to the existing `crafts` table is deferred, since that needs an ALTER on live data (section 9).
+
+## 9. Schema changes and migrations
+
+`db.create_all()` creates missing tables but never alters existing ones. New tables can be added safely that way. For anything touching `crafts`, introduce Flask-Migrate (Alembic) with a first migration that adopts the current schema, and take a database backup before running any migration against production.
+
+## 10. Build order
+
+| Phase | Work | Agents |
+|---|---|---|
+| 0 | Base fixes + write-key rollout (in progress) | backend, reviewer |
+| 1 | Inventory + craftables: Lua reader/uploader, backend endpoints, tables | oc-dev, backend-dev, reviewer |
+| 2 | Login + commands: backend, Lua executor with the done-file | backend-dev, oc-dev, reviewer |
+| 3 | Dashboard redesign to the owner's design, against the phase 1–2 API (can start in parallel with mock data once the API shape is agreed) | frontend-dev, reviewer |
+
+Each phase ends with the reviewer's check and an in-game test by the owner before production.
+
+## 11. Open questions for the owner
+
+1. ~~Refresh rates?~~ **Decided: yes**, inventory 5 min, craftables 30 min. The owner will watch the Supabase database for problems.
+2. ~~Name the CPUs in-game?~~ **Decided: yes**, see 7.5.
+3. ~~Hosting?~~ **Answered:** API on Render, database on Supabase, dashboard on Vercel. Bearer token, see section 6.
+4. ~~Inventory history?~~ **Decided: none.**
+5. ~~Request amount cap?~~ **Decided:** none for now, configurable, see 7.4.
+6. **Build order:** inventory first, or commands first?
+
+## 12. Risks and unknowns
+
+- Free-tier limits are not checked for this design: Render (the API sleeping when idle) and Supabase (database size, pausing). To verify before phase 1. The database is on Supabase, not Render (corrected 2026-12-05).
+- Whether renaming a CPU changes its position or anything else is unknown, and no longer matters once cancel uses names.
+- What `cancel()` does to sub-crafts and items in the CPU is undocumented.
+- `request` with `prioritizePower` is undocumented and won't be used.
+- The one bad `getItemsInNetwork()` read is unexplained; the guard in 4.3 limits its effect but doesn't explain it.
