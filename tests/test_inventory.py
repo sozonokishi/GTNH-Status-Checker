@@ -1,0 +1,435 @@
+"""Tests for the phase 1 inventory endpoints. Run: python tests/test_inventory.py
+
+Uses a throwaway SQLite file and a dummy API key; never touches the real database.
+SQLite differs from Postgres in timezones, FK cascades and string collation (see report notes).
+"""
+import datetime
+import os
+import sys
+import tempfile
+
+# app.py needs Python 3.11's datetime.UTC; patch it for the local 3.8
+datetime.UTC = datetime.timezone.utc
+
+TMP_DIR = tempfile.mkdtemp(prefix="gtnh_test_")
+os.environ["DATABASE_URL"] = "sqlite:///" + os.path.join(TMP_DIR, "test.db").replace("\\", "/")
+os.environ["UPDATE_API_KEY"] = "dummy-test-key"
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import app as appmod  # noqa: E402
+
+client = appmod.app.test_client()
+H = {"X-API-Key": "dummy-test-key"}
+failures = []
+
+
+def check(name, cond, extra=""):
+    print(("PASS " if cond else "FAIL ") + name + ((" | " + str(extra)) if (extra and not cond) else ""))
+    if not cond:
+        failures.append(name)
+
+
+def item(name, size, craftable=False, label=None, damage=0, tag=None):
+    return {"name": name, "damage": damage, "label": label or name, "size": size, "craftable": craftable, "tag": tag}
+
+
+def post(path, body=None, headers=H, **kw):
+    return client.post(path, json=body, headers=headers, **kw)
+
+
+def begin():
+    return post("/inventory/begin").get_json()["snapshot_id"]
+
+
+def upload(items, chunk_size=3, force=False):
+    """Full begin -> chunks -> commit. Returns the commit response."""
+    sid = begin()
+    chunks = [items[i:i + chunk_size] for i in range(0, len(items), chunk_size)]
+    for n, c in enumerate(chunks):
+        r = post("/inventory/chunk", {"snapshot_id": sid, "seq": n, "items": c})
+        assert r.status_code == 200, r.get_json()
+    body = {"snapshot_id": sid, "chunks": len(chunks), "items": len(items)}
+    if force:
+        body["force"] = True
+    return post("/inventory/commit", body)
+
+
+def reset_db():
+    with appmod.app.app_context():
+        appmod.db.session.query(appmod.InventoryItem).delete()
+        appmod.db.session.query(appmod.InventorySnapshot).delete()
+        appmod.db.session.commit()
+
+
+def counts():
+    with appmod.app.app_context():
+        return (appmod.InventorySnapshot.query.count(), appmod.InventoryItem.query.count())
+
+
+STOCK = [item("minecraft:stone", 9090779, label="Stone"),
+         item("minecraft:dirt", 500, label="Dirt"),
+         item("gregtech:gt.metaitem.01", 12, label="Copper Ingot", damage=11),
+         item("gregtech:gt.metaitem.01", 7, label="Tin Ingot", damage=57),
+         item("ae2:pattern", 0, craftable=True, label="Empty Craftable"),
+         item("minecraft:iron_ingot", 4000, craftable=True, label="Iron Ingot")]
+
+# ---------------------------------------------------------------- empty DB reads
+for path in ["/inventory", "/craftables"]:
+    r = client.get(path)
+    j = r.get_json()
+    check(f"empty DB {path} -> 200", r.status_code == 200, r.status_code)
+    check(f"empty DB {path} updated_at null, no items", j["updated_at"] is None and j["items"] == [] and j["total"] == 0, j)
+
+# ---------------------------------------------------------------- auth on all three write endpoints
+for path in ["/inventory/begin", "/inventory/chunk", "/inventory/commit"]:
+    r = post(path, {}, headers={})
+    check(f"{path} no key -> 401", r.status_code == 401 and r.get_json()["status"] == "Error", r.status_code)
+    r = post(path, {}, headers={"X-API-Key": "wrong"})
+    check(f"{path} wrong key -> 401", r.status_code == 401, r.status_code)
+check("401s created no snapshot", counts() == (0, 0), counts())
+
+real_key = appmod.UPDATE_API_KEY
+appmod.UPDATE_API_KEY = ""
+for path in ["/inventory/begin", "/inventory/chunk", "/inventory/commit", "/update-crafts"]:
+    r = post(path, {}, headers=H)
+    check(f"{path} server key unset -> 503", r.status_code == 503, r.status_code)
+appmod.UPDATE_API_KEY = real_key
+check("503s created no snapshot", counts() == (0, 0), counts())
+
+# ---------------------------------------------------------------- happy path
+r = upload(STOCK)
+j = r.get_json()
+check("first upload commit -> 200", r.status_code == 200 and j["status"] == "Success", j)
+check("commit reply counts", j.get("item_count") == 6 and j.get("in_stock_count") == 5, j)
+first_snapshot = j["snapshot_id"]
+
+r = client.get("/inventory?page_size=200")
+j = r.get_json()
+check("GET /inventory default hides empty rows", j["total"] == 5 and all(i["size"] > 0 for i in j["items"]), j["total"])
+check("GET /inventory updated_at is ISO UTC", j["updated_at"] and j["updated_at"].endswith("+00:00"), j["updated_at"])
+check("item fields", set(j["items"][0]) == {"item_key", "name", "damage", "label", "size", "craftable"}, j["items"][0])
+check("default sort label asc (case-insensitive)", [i["label"] for i in j["items"]] == ["Copper Ingot", "Dirt", "Iron Ingot", "Stone", "Tin Ingot"], [i["label"] for i in j["items"]])
+check("big size survives (bigint)", any(i["size"] == 9090779 for i in j["items"]))
+
+# ---------------------------------------------------------------- GET options
+j = client.get("/inventory?sort=size").get_json()
+check("sort=size defaults to biggest first", j["items"][0]["label"] == "Stone", [i["label"] for i in j["items"]])
+j = client.get("/inventory?sort=size&order=asc").get_json()
+check("sort=size&order=asc", j["items"][0]["label"] == "Tin Ingot", [i["label"] for i in j["items"]])
+j = client.get("/inventory?sort=label&order=desc").get_json()
+check("sort=label&order=desc", j["items"][0]["label"] == "Tin Ingot")
+j = client.get("/inventory?search=INGOT").get_json()
+check("search case-insensitive on label", j["total"] == 3, j["total"])
+j = client.get("/inventory?search=minecraft:dirt").get_json()
+check("search matches name", j["total"] == 1 and j["items"][0]["label"] == "Dirt", j)
+j = client.get("/inventory?search=%25").get_json()
+check("search '%' is literal, not a wildcard", j["total"] == 0, j["total"])
+j = client.get("/inventory?search=zzz").get_json()
+check("search no match -> total 0", j["total"] == 0 and j["items"] == [])
+j = client.get("/inventory?page_size=2&page=1").get_json()
+j2 = client.get("/inventory?page_size=2&page=3").get_json()
+check("paging page 1 has 2 of 5", len(j["items"]) == 2 and j["total"] == 5 and j["page_size"] == 2, j)
+check("paging last page has 1", len(j2["items"]) == 1, j2)
+check("paging past the end -> empty items", client.get("/inventory?page=99").get_json()["items"] == [])
+check("page_size capped at 200", client.get("/inventory?page_size=100000").get_json()["page_size"] == 200)
+j = client.get("/inventory?include_empty=true").get_json()
+check("include_empty=true adds empty craftable row", j["total"] == 6, j["total"])
+check("include_empty=0 hides it", client.get("/inventory?include_empty=0").get_json()["total"] == 5)
+for q in ["page=0", "page=abc", "page_size=0", "page_size=-5", "sort=bogus", "order=up", "include_empty=maybe"]:
+    r = client.get("/inventory?" + q)
+    check(f"GET /inventory?{q} -> 400 JSON", r.status_code == 400 and r.get_json()["status"] == "Error", r.status_code)
+
+# ---------------------------------------------------------------- /craftables
+j = client.get("/craftables").get_json()
+check("/craftables returns craftable rows incl. empty", j["total"] == 2 and {i["label"] for i in j["items"]} == {"Empty Craftable", "Iron Ingot"}, j)
+check("/craftables search", client.get("/craftables?search=iron").get_json()["total"] == 1)
+check("/craftables paging", len(client.get("/craftables?page_size=1").get_json()["items"]) == 1)
+check("/craftables bad param -> 400", client.get("/craftables?sort=x").status_code == 400)
+
+# ---------------------------------------------------------------- item_key with / without tag
+reset_db()
+upload([item("mod:thing", 5, damage=3), item("mod:thing", 6, damage=3, tag="QUJD"), item("mod:thing", 7, damage=3, tag="REVG"), item("mod:thing", 8, damage=3, tag="")])
+keys = [i["item_key"] for i in client.get("/inventory?sort=size&order=asc").get_json()["items"]]
+check("item_key without tag = name:damage", keys[0] == "mod:thing:3", keys)
+import hashlib  # noqa: E402
+check("item_key with tag = name:damage:sha1[:12]", keys[1] == "mod:thing:3:" + hashlib.sha1(b"QUJD").hexdigest()[:12], keys)
+check("different tags -> different keys", keys[1] != keys[2], keys)
+check("empty-string tag treated as no tag", keys[3] == "mod:thing:3", keys)
+with appmod.app.app_context():
+    check("tag stored as sent (not decoded)", appmod.InventoryItem.query.filter_by(size=6).one().tag == "QUJD")
+
+# ---------------------------------------------------------------- seq retry replaces
+reset_db()
+sid = begin()
+post("/inventory/chunk", {"snapshot_id": sid, "seq": 0, "items": [item("a:a", 1), item("a:b", 2)]})
+r = post("/inventory/chunk", {"snapshot_id": sid, "seq": 0, "items": [item("a:c", 3)]})
+check("re-sent seq -> 200", r.status_code == 200, r.get_json())
+r = post("/inventory/commit", {"snapshot_id": sid, "chunks": 1, "items": 1})
+check("commit counts only the replacement rows", r.status_code == 200 and r.get_json()["item_count"] == 1, r.get_json())
+check("retry left only replacement row", [i["name"] for i in client.get("/inventory").get_json()["items"]] == ["a:c"])
+
+# ---------------------------------------------------------------- commit refusals
+reset_db()
+sid = begin()
+post("/inventory/chunk", {"snapshot_id": sid, "seq": 0, "items": [item("a:a", 1)]})
+post("/inventory/chunk", {"snapshot_id": sid, "seq": 2, "items": [item("a:b", 1)]})
+r = post("/inventory/commit", {"snapshot_id": sid, "chunks": 3, "items": 2})
+check("missing chunk 1 -> 400", r.status_code == 400 and "missing [1]" in r.get_json()["message"], r.get_json())
+r = post("/inventory/commit", {"snapshot_id": sid, "chunks": 1, "items": 2})
+check("extra chunk beyond 'chunks' -> 400", r.status_code == 400, r.get_json())
+post("/inventory/chunk", {"snapshot_id": sid, "seq": 1, "items": [item("a:c", 1)]})
+r = post("/inventory/commit", {"snapshot_id": sid, "chunks": 3, "items": 99})
+check("item count mismatch -> 400", r.status_code == 400 and "mismatch" in r.get_json()["message"], r.get_json())
+check("refused commits published nothing", client.get("/inventory").get_json()["updated_at"] is None)
+r = post("/inventory/commit", {"snapshot_id": 99999, "chunks": 1, "items": 1})
+check("commit unknown snapshot -> 404", r.status_code == 404, r.status_code)
+r = post("/inventory/chunk", {"snapshot_id": 99999, "seq": 0, "items": []})
+check("chunk unknown snapshot -> 404", r.status_code == 404, r.status_code)
+
+# empty snapshot
+reset_db()
+sid = begin()
+r = post("/inventory/commit", {"snapshot_id": sid, "chunks": 0, "items": 0})
+check("empty snapshot commit -> 400", r.status_code == 400, r.get_json())
+
+# second begin discards open snapshot
+reset_db()
+old = begin()
+post("/inventory/chunk", {"snapshot_id": old, "seq": 0, "items": [item("a:a", 1)]})
+new = begin()
+check("second begin gives a new id", new != old)
+check("second begin deleted the open snapshot's rows", counts() == (1, 0), counts())
+r = post("/inventory/chunk", {"snapshot_id": old, "seq": 1, "items": []})
+check("chunk to discarded snapshot -> 404", r.status_code == 404, r.status_code)
+r = post("/inventory/commit", {"snapshot_id": old, "chunks": 1, "items": 1})
+check("commit of discarded snapshot -> 404", r.status_code == 404, r.status_code)
+
+# committed snapshot can't take more
+reset_db()
+r = upload(STOCK)
+done = r.get_json()["snapshot_id"]
+r = post("/inventory/chunk", {"snapshot_id": done, "seq": 9, "items": [item("a:a", 1)]})
+check("chunk to committed snapshot -> 409", r.status_code == 409 and r.get_json().get("reason") == "already_committed", r.get_json())
+r = post("/inventory/commit", {"snapshot_id": done, "chunks": 1, "items": 1})
+check("double commit -> 409", r.status_code == 409, r.status_code)
+
+# stale open snapshot (older than 15 min) is discarded by begin
+with appmod.app.app_context():
+    s = appmod.InventorySnapshot(started_at=datetime.datetime(2000, 1, 1), is_current=False)
+    appmod.db.session.add(s)
+    appmod.db.session.commit()
+    stale_id = s.id
+begin()
+with appmod.app.app_context():
+    check("stale open snapshot discarded by begin", appmod.db.session.get(appmod.InventorySnapshot, stale_id) is None)
+
+# ---------------------------------------------------------------- swap + 50% drop guard
+reset_db()
+big = [item(f"m:i{n}", 10 + n, label=f"Item {n:03d}") for n in range(10)]
+r = upload(big)
+snap_a = r.get_json()["snapshot_id"]
+check("first-ever snapshot accepted", r.status_code == 200)
+
+small = [item(f"m:i{n}", 10) for n in range(4)]  # 4 < 50% of 10
+r = upload(small)
+j = r.get_json()
+check("drop below 50% -> 200 Refused drop_guard", r.status_code == 200 and j["reason"] == "drop_guard" and j["status"] == "Refused" and j["message"], (r.status_code, j))
+check("refusal left current inventory untouched", client.get("/inventory").get_json()["total"] == 10)
+with appmod.app.app_context():
+    open_snap = appmod.InventorySnapshot.query.filter_by(committed_at=None).one().id
+r = post("/inventory/commit", {"snapshot_id": open_snap, "chunks": 2, "items": 4, "force": True})
+check("same snapshot re-committed with force=true -> 200", r.status_code == 200, r.get_json())
+check("force swapped in new data", client.get("/inventory").get_json()["total"] == 4)
+with appmod.app.app_context():
+    prev = appmod.db.session.get(appmod.InventorySnapshot, snap_a)
+    check("previous snapshot kept (not current) after commit", prev is not None and not prev.is_current and appmod.InventoryItem.query.filter_by(snapshot_id=snap_a).count() == 10)
+    check("only one current snapshot", appmod.InventorySnapshot.query.filter_by(is_current=True).count() == 1)
+check("previous + new snapshot present (10 + 4 rows)", counts() == (2, 14), counts())
+
+r = upload([item(f"m:j{n}", 1) for n in range(2)])
+check("exactly 50% is allowed (4 -> 2)", r.status_code == 200, r.get_json())
+with appmod.app.app_context():
+    check("snapshots older than the previous one are deleted", appmod.db.session.get(appmod.InventorySnapshot, snap_a) is None and appmod.InventoryItem.query.filter_by(snapshot_id=snap_a).count() == 0)
+    check("still only two snapshots after next commit", appmod.InventorySnapshot.query.count() == 2)
+r = upload([item("m:k", 1), item("m:z", 0, craftable=True)])
+check("guard counts in-stock only: 2 -> 1 in stock is fine", r.status_code == 200, r.get_json())
+r = upload([item("m:z", 0, craftable=True), item("m:y", 0, craftable=True)])
+check("all-empty upload (1 -> 0 in stock) -> Refused", r.status_code == 200 and r.get_json()["status"] == "Refused", r.get_json())
+r = upload([item("m:k", 1)], force=True)
+check("force=true on tiny upload ok", r.status_code == 200)
+check("force must be bool", post("/inventory/commit", {"snapshot_id": begin(), "chunks": 0, "items": 0, "force": "yes"}).status_code == 400)
+
+# ---------------------------------------------------------------- malformed bodies -> 400 not 500
+reset_db()
+sid = begin()
+raw_headers = {**H, "Content-Type": "application/json"}
+for path in ["/inventory/chunk", "/inventory/commit"]:
+    r = client.post(path, data="{not json", headers=raw_headers)
+    check(f"{path} malformed JSON -> 400", r.status_code == 400 and r.get_json()["status"] == "Error", r.status_code)
+    r = client.post(path, data="[1,2]", headers=raw_headers)
+    check(f"{path} JSON list body -> 400", r.status_code == 400, r.status_code)
+    r = client.post(path, data="", headers=raw_headers)
+    check(f"{path} empty body -> 400", r.status_code == 400, r.status_code)
+    r = client.post(path, data="hello", headers={**H, "Content-Type": "text/plain"})
+    check(f"{path} wrong content type -> 400", r.status_code == 400, r.status_code)
+    r = post(path, {"snapshot_id": "abc"})
+    check(f"{path} snapshot_id string -> 400", r.status_code == 400, r.status_code)
+    r = post(path, {"snapshot_id": True})
+    check(f"{path} snapshot_id bool -> 400", r.status_code == 400, r.status_code)
+    r = post(path, {})
+    check(f"{path} missing snapshot_id -> 400", r.status_code == 400, r.status_code)
+
+good = item("a:a", 1)
+bad_chunks = {
+    "seq string": {"snapshot_id": sid, "seq": "0", "items": []},
+    "seq negative": {"snapshot_id": sid, "seq": -1, "items": []},
+    "seq missing": {"snapshot_id": sid, "items": []},
+    "items not list": {"snapshot_id": sid, "seq": 0, "items": "x"},
+    "items missing": {"snapshot_id": sid, "seq": 0},
+    "item not object": {"snapshot_id": sid, "seq": 0, "items": [5]},
+    "name missing": {"snapshot_id": sid, "seq": 0, "items": [{**good, "name": None}]},
+    "size string": {"snapshot_id": sid, "seq": 0, "items": [{**good, "size": "5"}]},
+    "size float": {"snapshot_id": sid, "seq": 0, "items": [{**good, "size": 5.5}]},
+    "size negative": {"snapshot_id": sid, "seq": 0, "items": [{**good, "size": -1}]},
+    "size too big": {"snapshot_id": sid, "seq": 0, "items": [{**good, "size": 2**63}]},
+    "size bool": {"snapshot_id": sid, "seq": 0, "items": [{**good, "size": True}]},
+    "damage string": {"snapshot_id": sid, "seq": 0, "items": [{**good, "damage": "0"}]},
+    "craftable string": {"snapshot_id": sid, "seq": 0, "items": [{**good, "craftable": "true"}]},
+    "tag number": {"snapshot_id": sid, "seq": 0, "items": [{**good, "tag": 5}]},
+    "label too long": {"snapshot_id": sid, "seq": 0, "items": [{**good, "label": "x" * 300}]},
+    "1001 items": {"snapshot_id": sid, "seq": 0, "items": [good] * 1001},
+    "one bad among good": {"snapshot_id": sid, "seq": 0, "items": [good, good, {**good, "size": "x"}]},
+}
+for label, body in bad_chunks.items():
+    r = post("/inventory/chunk", body)
+    check(f"chunk {label} -> 400", r.status_code == 400 and r.get_json()["status"] == "Error", (r.status_code, r.get_json()))
+check("bad chunks stored nothing", counts()[1] == 0, counts())
+r = post("/inventory/chunk", {"snapshot_id": sid, "seq": 0, "items": [{**good, "size": 5.0}]})
+check("whole-number float size accepted", r.status_code == 200, r.get_json())
+r = post("/inventory/chunk", {"snapshot_id": sid, "seq": 1, "items": [good] * 1000})
+check("exactly 1000 items accepted", r.status_code == 200, r.get_json())
+
+bad_commits = {
+    "chunks string": {"snapshot_id": sid, "chunks": "2", "items": 1},
+    "chunks negative": {"snapshot_id": sid, "chunks": -1, "items": 1},
+    "items missing": {"snapshot_id": sid, "chunks": 1},
+    "items float": {"snapshot_id": sid, "chunks": 1, "items": 1.5},
+}
+for label, body in bad_commits.items():
+    r = post("/inventory/commit", body)
+    check(f"commit {label} -> 400", r.status_code == 400, (r.status_code, r.get_json()))
+
+# ---------------------------------------------------------------- Lua uploader contract
+reset_db()
+r = post("/inventory/begin", {})
+check("begin with body {} -> 200", r.status_code == 200 and "snapshot_id" in r.get_json(), r.get_json())
+sid = r.get_json()["snapshot_id"]
+no_tag_key = {"name": "a:a", "damage": 0, "label": "A", "size": 1, "craftable": False}  # 'tag' key omitted
+r = post("/inventory/chunk", {"snapshot_id": sid, "seq": 0, "items": [no_tag_key, {**no_tag_key, "name": "a:b", "tag": "QUJD"}]})
+check("item with 'tag' key omitted accepted", r.status_code == 200, r.get_json())
+r = post("/inventory/commit", {"snapshot_id": sid, "chunks": 1, "items": 2, "force": False})
+check("commit with force=false -> 200", r.status_code == 200, r.get_json())
+check("omitted tag keyed like null tag", client.get("/inventory?search=a:a").get_json()["items"][0]["item_key"] == "a:a:0")
+
+# existing endpoint: entry with extra 'name' key and idle CPUs omitted still accepted
+cpu = {"name": "CPU-1", "isBusy": True, "finalOutput": {"label": "X", "size": 3}, "pendingItems": [], "activeItems": []}
+r = post("/update-crafts", [cpu])
+check("/update-crafts entry with 'name' accepted", r.status_code == 200, r.get_json())
+r = post("/update-crafts", [])
+check("/update-crafts with all idle CPUs omitted -> 200", r.status_code == 200, r.get_json())
+
+# ---------------------------------------------------------------- reviewer round: column lengths, ranges, consistency, update-crafts
+cols = appmod.InventoryItem.__table__.c
+check("name column fits validator max", cols.name.type.length >= appmod.MAX_NAME_LEN)
+check("label column fits validator max", cols.label.type.length >= appmod.MAX_NAME_LEN)
+worst_key = appmod.make_item_key("n" * appmod.MAX_NAME_LEN, -2**31, "T" * 50)
+check("longest possible item_key fits column", cols.item_key.type.length >= len(worst_key), (cols.item_key.type.length, len(worst_key)))
+reset_db()
+r = upload([item("n" * 255, 5, label="l" * 255, damage=-2**31, tag="T" * 1000)])
+check("max-length name/label/damage item commits", r.status_code == 200, r.get_json())
+check("inventory_items.id is BigInteger on Postgres", "BIGINT" in str(cols.id.type.compile(dialect=__import__("sqlalchemy.dialects.postgresql", fromlist=["x"]).dialect())))
+check("id still auto-numbers on SQLite", client.get("/inventory").get_json()["total"] == 1)
+
+reset_db()
+sid = begin()
+for field, value in [("snapshot_id", 2**31), ("snapshot_id", -1), ("seq", 2**31), ("seq", 10**30)]:
+    body = {"snapshot_id": sid, "seq": 0, "items": [], **{field: value}}
+    check(f"chunk {field}={value} out of range -> 400", post("/inventory/chunk", body).status_code == 400)
+for field in ["chunks", "items"]:
+    body = {"snapshot_id": sid, "chunks": 1, "items": 1, field: 2**31}
+    check(f"commit {field}=2^31 -> 400", post("/inventory/commit", body).status_code == 400)
+check("commit snapshot_id 2^31 -> 400", post("/inventory/commit", {"snapshot_id": 2**31, "chunks": 1, "items": 1}).status_code == 400)
+check("damage 2^31 -> 400", post("/inventory/chunk", {"snapshot_id": sid, "seq": 0, "items": [{**good, "damage": 2**31}]}).status_code == 400)
+check("size 2^63 -> 400", post("/inventory/chunk", {"snapshot_id": sid, "seq": 0, "items": [{**good, "size": 2**63}]}).status_code == 400)
+check("size 2^63-1 accepted", post("/inventory/chunk", {"snapshot_id": sid, "seq": 0, "items": [{**good, "size": 2**63 - 1}]}).status_code == 200)
+check("NUL in name -> 400", post("/inventory/chunk", {"snapshot_id": sid, "seq": 0, "items": [{**good, "name": "a\x00b"}]}).status_code == 400)
+for q in ["page=100001", "page=99999999999999999999", "page=" + "9" * 5000, "search=a%00b"]:
+    r = client.get("/inventory?" + q)
+    check(f"GET /inventory?{q[:30]} -> 400", r.status_code == 400 and r.get_json()["status"] == "Error", r.status_code)
+check("page=100000 ok", client.get("/inventory?page=100000").status_code == 200)
+check("huge page_size capped, not an error", client.get("/inventory?page_size=99999999999999999999").get_json()["page_size"] == 200)
+
+# search escape character '!' (and '!' itself is literal)
+reset_db()
+upload([item("m:a", 5, label="Wow! 100%"), item("m:b", 5, label="Wow 1005"), item("m:c_d", 5, label="under_score")])
+check("search '!' literal", client.get("/inventory?search=!").get_json()["total"] == 1)
+check("search '100%' literal", [i["label"] for i in client.get("/inventory?search=100%25").get_json()["items"]] == ["Wow! 100%"])
+check("search '_' literal", client.get("/inventory?search=_").get_json()["total"] == 1)
+
+# read consistency: a reader that picked the old snapshot still finds its rows after a commit
+reset_db()
+upload([item(f"m:i{n}", 5) for n in range(6)])
+with appmod.app.app_context():
+    old_current = appmod.InventorySnapshot.query.filter_by(is_current=True).one().id
+upload([item(f"m:j{n}", 5) for n in range(6)])
+with appmod.app.app_context():
+    check("rows of previous snapshot still readable right after a commit", appmod.InventoryItem.query.filter_by(snapshot_id=old_current).count() == 6)
+check("GET shows only the new snapshot's rows", {i["name"][:3] for i in client.get("/inventory?page_size=200").get_json()["items"]} == {"m:j"})
+
+# /update-crafts hardening
+cpu_ok = {"isBusy": True, "finalOutput": {"label": "Z", "size": 3}, "pendingItems": [{"label": "p", "size": 1}], "activeItems": [{"label": "a", "size": 2}]}
+H_JSON = {**H, "Content-Type": "application/json"}
+for label, raw in [("null", "null"), ("object", '{"a":1}'), ("string", '"x"'), ("number", "5"), ("malformed", "{bad"), ("empty body", "")]:
+    r = client.post("/update-crafts", data=raw, headers=H_JSON)
+    check(f"/update-crafts {label} body -> JSON 400", r.status_code == 400 and r.get_json()["status"] == "Error", (r.status_code, r.get_data()[:60]))
+for label, body in [("entry not object", [5]),
+                    ("finalOutput string", [{**cpu_ok, "finalOutput": "x"}]),
+                    ("finalOutput no size", [{**cpu_ok, "finalOutput": {"label": "Z"}}]),
+                    ("pendingItems null", [{**cpu_ok, "pendingItems": None}]),
+                    ("activeItems missing", [{k: v for k, v in cpu_ok.items() if k != "activeItems"}]),
+                    ("pending item bad label", [{**cpu_ok, "pendingItems": [{"label": 5, "size": 1}]}]),
+                    ("active item size string", [{**cpu_ok, "activeItems": [{"label": "a", "size": "2"}]}]),
+                    ("size beyond int32", [{**cpu_ok, "finalOutput": {"label": "Z", "size": 2**31}}])]:
+    r = post("/update-crafts", body)
+    check(f"/update-crafts {label} -> 400", r.status_code == 400 and r.get_json()["status"] == "Error", (r.status_code, r.get_data()[:60]))
+with appmod.app.app_context():
+    check("rejected /update-crafts bodies wrote nothing", appmod.Crafts.query.filter_by(final_label="Z").count() == 0)
+r = post("/update-crafts", [cpu_ok])
+check("valid /update-crafts body unchanged -> 200 Success", r.status_code == 200 and r.get_json() == {"status": "Success", "message": "Received data."}, r.get_json())
+with appmod.app.app_context():
+    row = appmod.Crafts.query.filter_by(final_label="Z").one()
+    check("valid body stored as before", row.remaining_size == 3 and len(row.pending) == 1 and len(row.active) == 1)
+r = post("/update-crafts", [])
+check("/update-crafts [] -> Success", r.status_code == 200 and r.get_json()["status"] == "Success")
+r = post("/update-crafts", {})
+check("/update-crafts {} -> Success (no CPUs)", r.status_code == 200 and r.get_json()["status"] == "Success", r.get_data()[:80])
+r = post("/update-crafts", [{"isBusy": False}, {"isBusy": True, "finalOutput": None}])
+check("idle / no-craft entries still accepted", r.status_code == 200, r.get_json())
+# empty nested lists written as {} by some Lua JSON libraries must still be accepted (old behaviour)
+with appmod.app.app_context():
+    before = appmod.Crafts.query.filter_by(final_label="EmptyObj").count()
+r = post("/update-crafts", [{"isBusy": True, "finalOutput": {"label": "EmptyObj", "size": 3}, "pendingItems": {}, "activeItems": {}}])
+with appmod.app.app_context():
+    after = appmod.Crafts.query.filter_by(final_label="EmptyObj").count()
+check("busy CPU with pendingItems/activeItems as {} -> 200 and craft saved", r.status_code == 200 and after == before + 1, (r.get_json(), before, after))
+r = post("/update-crafts", [{"isBusy": True, "finalOutput": {"label": "EmptyObj", "size": 3}, "pendingItems": {"a": 1}, "activeItems": []}])
+check("non-empty object for pendingItems still -> 400", r.status_code == 400, r.status_code)
+
+# ---------------------------------------------------------------- 413 on oversized body
+r = client.post("/inventory/chunk", data=b"x" * (2 * 1024 * 1024 + 10), headers={**H, "Content-Type": "application/json"})
+check("oversized body -> JSON 413", r.status_code == 413 and r.is_json and r.get_json()["status"] == "Error", (r.status_code, r.content_type))
+big_body = {"snapshot_id": sid, "seq": 5, "items": [{**good, "tag": "A" * 90000}] * 25}
+r = post("/inventory/chunk", big_body)
+check("valid-JSON oversized body -> 413", r.status_code == 413, r.status_code)
+
+print("\nFAILURES:", failures if failures else "none")
+sys.exit(1 if failures else 0)

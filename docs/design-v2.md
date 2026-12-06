@@ -55,13 +55,15 @@ dashboard ──POST /commands (logged in)─▶ server (queued until the script
 
 ### 4.1 What is sent
 
-Only entries with `size > 0`. Craftable-but-empty entries come from the craftables list instead.
+**(revised 2026-12-05, phase 1)** Every `getItemsInNetwork()` entry that is in stock **or** craftable, so the craftables list comes from the same read (section 5). About 6700 entries.
 
 ```json
-{"name": "minecraft:stone", "damage": 0, "tag": null, "label": "Stone", "size": 9090779, "craftable": false}
+{"name": "minecraft:stone", "damage": 0, "label": "Stone", "size": 9090779, "craftable": false, "tag": null}
 ```
 
-About 4100 entries, sent in chunks of 500 (roughly 40 KB each).
+- `size` may be 0 only when `craftable` is true.
+- `tag`: the raw NBT `tag` string is binary (gzip bytes), which JSON can't carry, so the script sends it **base64-encoded**, or `null` when the entry has no tag. The server never decodes it; it only hashes it for identity.
+- Sent in chunks of up to 500 entries (the script yields between chunks so the in-game computer never runs too long without yielding). The server refuses chunks over 1000 entries and request bodies over 2 MB.
 
 ### 4.2 Upload protocol
 
@@ -75,7 +77,9 @@ Uncommitted snapshots older than 15 minutes are discarded. All three need the wr
 
 ### 4.3 Bad-read guard
 
-Before uploading, the script compares the in-stock count with the last successful upload. If it dropped by more than 50 %, it waits 10 s, re-reads once, and if it is still low it skips this cycle and reports `inventory_skipped` in its next craft post. The server also refuses a commit that drops more than 50 % unless the script sends `"force": true` after three skipped cycles in a row (so a genuine big withdrawal still lands eventually).
+Before uploading, the script compares the in-stock count with the last successful upload (kept in memory, so the first read after a restart is always accepted). If it dropped by more than 50 %, it waits 10 s, re-reads once, and if it is still low it skips this cycle and prints why. After three skipped cycles in a row it uploads anyway with `"force": true` on the commit, so a genuine big withdrawal still lands eventually.
+
+The server applies the same rule independently: it refuses a commit whose in-stock count is below half of the current snapshot's, unless `"force": true`. The refusal is an ordinary HTTP 200 reply with `{"status": "Refused", "reason": "drop_guard"}`, because OpenComputers may not pass a 4xx reply body (or code) to the script (revised 2026-12-05 after review). The script counts a refusal as a skipped cycle, so after a restart (when it has no last count) a real big drop still lands after three refusals. (`inventory_skipped` reporting is dropped from phase 1: the craft post body is a bare list today, and changing its shape waits for phase 2.)
 
 ### 4.4 Storage
 
@@ -90,7 +94,22 @@ Current inventory only, no history. **(decided)** About 4100 rows, replaced ever
 
 ## 5. Craftables
 
-Same chunked upload as inventory (`/craftables/begin|chunk|commit`), replacing the whole list. Stored per entry: `item_key`, `name`, `damage`, `tag`, `label`, `kind` (`item` or `fluid`). Public read: `GET /craftables?search=`. This is what the request picker searches.
+**(revised 2026-12-05, phase 1)** No separate upload. `getItemsInNetwork()` already flags craftable entries, including craftable-but-empty ones, so `GET /craftables?search=&page=&page_size=` returns the current inventory rows with `craftable = true`. This is what the request picker searches. Reading `getCraftables()` instead would need one `getStack()` call per recipe (possibly one game tick each, minutes for ~4000).
+
+`probe_craftables.lua` checks this assumption in-game (sampled coverage, `getStack()` cost). If craftables turn out to be missing from the inventory list, a separate craftables upload is added back.
+
+## 5a. Phase 1 server contract (details)
+
+- Write endpoints (`/inventory/begin|chunk|commit`) use the same `X-API-Key` check as `/update-crafts` (shared helper; 503 if unset, 401 if wrong).
+- Every JSON reply has `"status": "Success"` or `"status": "Error"` plus `"message"`. Malformed bodies get 400, never 500.
+- `begin`: discards any uncommitted snapshot older than 15 minutes, and any other open (uncommitted) snapshot, then returns `{"status": "Success", "snapshot_id": n}`.
+- `chunk`: `{"snapshot_id", "seq", "items"}`. `seq` starts at 0. Re-sending the same `seq` replaces that chunk's rows (safe to retry). Rejected if the snapshot is unknown, committed, or discarded.
+- `commit`: `{"snapshot_id", "chunks", "items", "force"?}`. Checks that chunks `0..chunks-1` all arrived and that the row total equals `items`. Then, in one transaction, marks it current and deletes the previous snapshot's rows. Reply includes `item_count` and `in_stock_count`.
+- `item_key` = `name:damage` when there is no tag, else `name:damage:` + the first 12 hex characters of sha1(tag string).
+- `GET /inventory?search=&page=1&page_size=50&sort=label|size&order=asc|desc`. `page_size` is capped at 200. Search is case-insensitive over label and name. Reply: `{"status", "updated_at" (ISO UTC, null if no snapshot), "total", "page", "page_size", "items": [{"item_key", "name", "damage", "label", "size", "craftable"}]}`. Defaults to in-stock rows only; `include_empty=true` also returns craftable-but-empty rows.
+- New tables only, created by `db.create_all()`. The existing `crafts` tables are not touched, so no migration is needed in phase 1.
+- Timestamps stored as naive UTC.
+- **Craft-post rhythm (added after review, 2026-12-05):** the server links consecutive craft posts only if they are at most 70 s apart (that is how `stuck_count` grows). The script therefore sleeps `60 s minus the time the loop took`, so a 5-minute inventory upload never delays the next craft post.
 
 ## 6. Login (for request and cancel)
 
@@ -148,7 +167,7 @@ Payload: `{"cpu_name", "expected_output": {"label", "name"}}`. Before cancelling
 - that CPU is not busy;
 - it is now crafting something other than `expected_output` (the craft finished and another started in between).
 
-The craft-status payload gains `cpu_name` so the dashboard knows which CPU each craft is on. A busy CPU with an empty or duplicate name is shown with cancel disabled and a note to name it in-game.
+The craft-status payload gains `cpu_name` so the dashboard knows which CPU each craft is on (the script sends it from phase 1; the server stores it from phase 2). A busy CPU with an empty or duplicate name is shown with cancel disabled and a note to name it in-game.
 
 Confirmed on 2026-11-29: `finalOutput()` returns the output (label, size, name, damage) on a busy CPU, so the "still crafting the same thing" check works. Each CPU method call takes about 0.05 s (one tick).
 
@@ -186,7 +205,9 @@ Each phase ends with the reviewer's check and an in-game test by the owner befor
 
 ## 12. Risks and unknowns
 
-- Free-tier limits are not checked for this design: Render (the API sleeping when idle) and Supabase (database size, pausing). To verify before phase 1. The database is on Supabase, not Render (corrected 2026-12-05).
+- Free-tier limits (checked 2026-12-05 from the providers' docs, not from the owner's dashboards):
+  - **Render:** a free web service sleeps after 15 minutes with no requests, and each workspace gets 750 free instance hours a month. Using them all up suspends every free service until the next month. The game posts every minute, so the API never sleeps and uses about 744 hours in a 31-day month. That fits, but only if this is the only always-awake free service in the workspace.
+  - **Supabase:** 500 MB per free project, and projects with low activity over 7 days get paused (with a warning email first). The game writes every minute, so pausing shouldn't happen while the base runs. Inventory adds roughly 6700 small rows, replaced every 5 minutes. The 14-day craft history is the bigger unknown: the owner should check the database size on the Supabase dashboard.
 - Whether renaming a CPU changes its position or anything else is unknown, and no longer matters once cancel uses names.
 - What `cancel()` does to sub-crafts and items in the CPU is undocumented.
 - `request` with `prioritizePower` is undocumented and won't be used.
