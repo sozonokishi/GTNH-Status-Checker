@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import LineChart from './Chart'
 import { ago, amount, compact, exact, stuckColor } from './format'
 import { buildServer, craftDetail, itemHistory, queryInventory } from './mockData'
@@ -136,8 +136,8 @@ export default function Dashboard() {
         <header className="top">
           <h1>{pageInfo.label}</h1>
           <div className="fresh" aria-label="Data freshness">
-            <FreshChip what="Crafts" ageMs={craftsAge} everyMs={60_000} staleMs={STALE_AFTER_MS} every="~60 s" />
-            <FreshChip what="Inventory" ageMs={invAge} everyMs={5 * 60_000} staleMs={15 * 60_000} every="~5 min" />
+            <FreshChip what="Crafts" ageMs={craftsAge} everyMs={60_000} staleMs={STALE_AFTER_MS} every="60 s" stale="3 min" />
+            <FreshChip what="Inventory" ageMs={invAge} everyMs={5 * 60_000} staleMs={15 * 60_000} every="5 min" stale="15 min" />
           </div>
         </header>
 
@@ -173,13 +173,31 @@ export default function Dashboard() {
 
 // "Is this live?" at a glance, top right of every page.
 // Green: within two report intervals. Amber: late. Red: stale (crafts: same threshold as the banner).
-function FreshChip({ what, ageMs, everyMs, staleMs, every }: { what: string; ageMs: number; everyMs: number; staleMs: number; every: string }) {
+// Hover or keyboard focus shows a small tooltip: when the last update came, what the state
+// means, and how often updates are expected.
+function FreshChip({ what, ageMs, everyMs, staleMs, every, stale }: { what: string; ageMs: number; everyMs: number; staleMs: number; every: string; stale: string }) {
+  const tipId = useId()
   const state = ageMs > staleMs ? 'stale' : ageMs > 2 * everyMs ? 'late' : 'live'
   const word = state === 'live' ? 'Live' : state === 'late' ? 'Late' : 'Stale'
+  const last = new Date(Date.now() - ageMs)
+  const time = last.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
+  //older than today: say which day too, e.g. "Mon 7 Dec, 04:26"
+  const at = last.toDateString() === new Date().toDateString()
+    ? time
+    : `${last.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })}, ${time}`
+  const meaning =
+    state === 'live' ? 'Updating normally.'
+    : state === 'late' ? 'The last update is later than usual.'
+    : `No update for over ${stale}. What you see may be out of date; the in-game script may have stopped.`
   return (
-    <span className={'chip ' + state} title={`Expected about every ${every.replace("~", "")}`}>
+    <span className={'chip ' + state} tabIndex={0} aria-describedby={tipId}>
       <i aria-hidden />
       <b>{what}</b> {word} · {ago(ageMs)}
+      <span className="chip-tip" role="tooltip" id={tipId}>
+        <b>Last update {at}</b>
+        <span>{meaning}</span>
+        <span className="muted">Expected about every {every} · stale after {stale}</span>
+      </span>
     </span>
   )
 }
@@ -261,11 +279,17 @@ function Highlights({
   return (
     <section className="highlights" aria-label="Highlights">
       {stuck.length > 0 && (
-        <div className={'panel hl stuck' + (stale ? ' dim' : '')}>
+        <div className="panel hl stuck">
           <h2>
             <Icon name="warn" /> Stuck <span className="count">{stuck.length}</span>
+            {/* only while the craft feed is silent: this list is from the last report, not now */}
+            {stale && (
+              <span className="tag stale" title="The craft feed stopped reporting. This list is from the last report and may not be current.">
+                Last known
+              </span>
+            )}
           </h2>
-          <p className="sub">No progress for {server.stuckThreshold}+ minutes{stale ? ' (as of the last report)' : ''}</p>
+          <p className="sub">No progress for {server.stuckThreshold}+ minutes</p>
           <ul>
             {stuck.map((c) => (
               <StuckItem key={c.craft_id} craft={c} />
@@ -360,9 +384,12 @@ function CraftStatus({ minutes, threshold }: { minutes: number; threshold: numbe
 function StuckItem({ craft: c }: { craft: CraftRow }) {
   const [open, setOpen] = useState(false)
   const detail = open ? craftDetail(c.craft_id) : null
+  //same look as the Crafts page: a status-colour edge on the row and on its open detail,
+  //and the detail on a darker background so several open crafts stay easy to tell apart
+  const edge = { boxShadow: `inset 3px 0 0 0 ${statusColor(c.stuck_count, STUCK_THRESHOLD)}` }
   return (
     <li>
-      <button className="hl-row" onClick={() => setOpen(!open)} aria-expanded={open}>
+      <button className="hl-row edge" style={edge} onClick={() => setOpen(!open)} aria-expanded={open}>
         <Slot itemKey={labelKey(c.output_label)} label={c.output_label} size={c.remaining_size} px={32} note="Remaining" />
         <div className="hl-text">
           <span className="name" title={plain(c.output_label)}>
@@ -374,7 +401,7 @@ function StuckItem({ craft: c }: { craft: CraftRow }) {
         <span className={'chev' + (open ? ' open' : '')} aria-hidden />
       </button>
       {detail && (
-        <div className="stuck-detail">
+        <div className="detail" style={edge}>
           {detail.pending.length > 0 && <SubList title="Pending items" items={detail.pending} />}
           {detail.active.length > 0 && <SubList title="Active items" items={detail.active} />}
           {detail.pending.concat(detail.active).some((x) => x.unchanged) && (

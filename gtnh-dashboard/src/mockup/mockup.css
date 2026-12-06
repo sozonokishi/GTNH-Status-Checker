@@ -111,6 +111,12 @@ ul { list-style: none; }
 .chip.late { border-color: #6b5a1e; }
 .chip.stale i { background: var(--bad); }
 .chip.stale { border-color: var(--bad); color: #fde2e2; }
+/* chip tooltip: shows on hover and on keyboard focus, below the chip, right-aligned (chips sit at the right) */
+.chip { position: relative; cursor: default; }
+.chip-tip { display: none; position: absolute; z-index: 40; top: calc(100% + 6px); right: -1px; width: max-content; max-width: 260px; flex-direction: column; gap: 3px; padding: 7px 10px; background: var(--bg, #1b1c20); border: 1px solid var(--line); box-shadow: 0 4px 14px rgb(0 0 0 / 0.45); font-size: 12px; line-height: 1.35; color: var(--text); text-align: left; white-space: normal; }
+.chip-tip .muted { color: var(--muted); }
+/* :focus (not just :focus-visible) so a tap on a phone opens it too */
+.chip:hover .chip-tip, .chip:focus .chip-tip { display: flex; }
 .alert { background: #2d1a1a; border: 1px solid var(--bad); border-left-width: 3px; padding: 10px 14px; margin-top: 10px; }
 
 /* panels */
@@ -131,7 +137,6 @@ ul { list-style: none; }
 .hl.stuck { border-left-color: var(--warn); }
 .hl.done { border-left-color: var(--muted); } /* neutral: ended may mean cancelled, so no success green */
 .hl.drops { border-left-color: var(--bad); }
-.hl.dim { opacity: 0.6; }
 .hl h2 { font-family: var(--font-pixel); font-size: 13px; text-transform: uppercase; letter-spacing: 1px; }
 .hl.stuck h2 { color: var(--warn); }
 .hl.done h2 { color: var(--text); }
@@ -150,7 +155,7 @@ button.hl-row:hover { background: rgba(255, 255, 255, 0.04); }
 .all-clear h2 { font-family: var(--font-pixel); font-size: 16px; text-transform: uppercase; letter-spacing: 2px; color: var(--good); }
 .all-clear p { color: var(--muted); }
 .tick { font-size: 28px; color: var(--good); }
-.stuck-detail { padding: 0 0 10px 12px; }
+.hl-row.edge { padding: 7px 10px; }
 
 /* favorites placeholder */
 .fav { border-style: dashed; border-color: var(--line); background: transparent; }
@@ -184,6 +189,8 @@ button:hover > .chev { border-color: var(--text); }
 .subrow.unch .name { color: var(--warn); }
 .tag { font-style: normal; font-size: 11px; padding: 0 6px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
 .tag.warn { border-color: var(--warn); color: var(--warn); }
+/* "Last known" next to a heading: same red as the Stale chip; plain UI font, not the pixel heading font */
+.tag.stale { border-color: var(--bad); color: #fde2e2; margin-left: 8px; font-family: var(--font-ui); text-transform: none; letter-spacing: 0; vertical-align: middle; cursor: default; }
 
 /* inventory */
 .strip { display: flex; flex-wrap: wrap; gap: 2px 16px; font-size: 12px; color: var(--muted); margin: -4px 0 10px; }
@@ -255,6 +262,8 @@ button.slot:hover { box-shadow: inset 0 0 0 1px var(--accent); }
   .page { padding: 0 10px 40px; }
   .highlights { grid-template-columns: 1fr; }
   .top h1 { font-size: 15px; }
+  /* chips wrap to the left on phones: open the tooltip to the right instead */
+  .chip-tip { right: auto; left: -1px; max-width: calc(100vw - 40px); }
   .crow { grid-template-columns: auto minmax(0, 1fr) 14px; }
   .crow .cstate { grid-column: 2; grid-row: 2; }
   .crow .chev { grid-column: 3; grid-row: 1 / span 2; }
