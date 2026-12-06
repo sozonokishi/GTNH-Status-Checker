@@ -1,0 +1,334 @@
+// SAMPLE DATA ONLY. Nothing here talks to the network.
+// Each exported function mimics one endpoint, so a real fetch can replace it later.
+import type {
+  CompletedCraftsResponse,
+  CraftDetailResponse,
+  CraftRow,
+  CraftsResponse,
+  Drop,
+  DropsResponse,
+  HistoryPoint,
+  InventoryResponse,
+  InventoryRow,
+  ItemHistoryResponse,
+  Kind,
+  SummaryResponse,
+  TotalsHistoryResponse,
+  TotalsPoint,
+} from './types'
+
+export type Scenario = 'busy' | 'quiet' | 'idle' | 'stale'
+
+const HOUR = 3600_000
+const MIN = 60_000
+
+function hash(s: string): number {
+  let h = 2166136261
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619)
+  return h >>> 0
+}
+function rng(seed: number) {
+  let a = seed
+  return () => {
+    a |= 0
+    a = (a + 0x6d2b79f5) | 0
+    let t = Math.imul(a ^ (a >>> 15), 1 | a)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+const iso = (t: number) => new Date(t).toISOString()
+
+// ---------------------------------------------------------------- inventory
+
+// A frozen copy of the live inventory (gitignored, written by the icon build step).
+// It gives the sample real item_keys, so real icons show up.
+// Optional: a missing file gives an empty list, so a fresh clone still builds.
+const LIVE: InventoryRow[] =
+  (Object.values(import.meta.glob('./liveSample.json', { eager: true, import: 'default' }))[0] as InventoryRow[] | undefined) ?? []
+const LIVE_BY_LABEL = new Map<string, InventoryRow>()
+for (const r of LIVE) if (!LIVE_BY_LABEL.has(r.label)) LIVE_BY_LABEL.set(r.label, r)
+
+const row = (label: string, size: number, kind: Kind = 'item', craftable = false, name?: string): InventoryRow => {
+  const real = LIVE_BY_LABEL.get(label)
+  if (real && real.kind === kind) return { ...real, size, craftable }
+  const id = name ?? (kind === 'fluid' ? label.toLowerCase().replace(/\s+/g, '.') : ['gregtech', 'dreamcraft', 'miscutils'][hash(label) % 3] + ':gt.metaitem.' + (hash(label) % 99))
+  const damage = kind === 'fluid' ? 0 : hash(label) % 32000
+  return { item_key: kind === 'fluid' ? `fluid:${id}` : `${id}:${damage}`, name: id, damage, label, size, craftable, kind }
+}
+
+// Real names from the base. Sizes of the first group are the owner's real numbers.
+const HAND: InventoryRow[] = [
+  row('Proteus Stone Dust', 51_624_888_003, 'item', true),
+  row('Gold Nanites', 0, 'item', true),
+  row('Black Hole Seed', 3, 'item', true),
+  row('Eternal Magnetic Chassis', 6, 'item', true),
+  row('Dyson Swarm Ground Unit', 48, 'item', true),
+  row('Molten SpaceTime', 53_461_035, 'fluid', true),
+  row('Mutated Living Solder', 3_233_867_572, 'fluid', true),
+  row('Water', 4_503_599_627_370_495, 'fluid', false),
+  row('Molten Dragonblood', 9_870_400, 'fluid', true),
+  row('Stone', 9_090_779, 'item', false, 'minecraft:stone'),
+  row('Cobblestone', 214_903_112, 'item', false, 'minecraft:cobblestone'),
+  row('Neutronium Plate', 2_816, 'item', true),
+  row('Hypogen Ingot', 1_024, 'item', true),
+  row('Raw Starlight Catalyst', 27, 'item', true),
+  row('Transcendentally Amplified Magnetic Confinement Field Generator Casing (Mk. III, Tier 14)', 2, 'item', true),
+  row('Molten Shirabon', 12_960_000, 'fluid', true),
+  row('Liquid Helium', 188_000_000_000, 'fluid', true),
+  row('Oxygen Gas', 7_412_990_300, 'fluid', true),
+]
+
+const MATERIALS = [
+  'Iron', 'Copper', 'Tin', 'Gold', 'Silver', 'Lead', 'Nickel', 'Zinc', 'Aluminium', 'Titanium',
+  'Tungsten', 'Chrome', 'Platinum', 'Iridium', 'Osmium', 'Naquadah', 'Duranium', 'Neutronium',
+  'Draconium', 'Cerium', 'Holmium', 'Bismuth', 'Steel', 'Bronze', 'Electrum', 'Palladium',
+]
+const FORMS = ['Dust', 'Ingot', 'Plate', 'Gear', 'Rod', 'Wire']
+
+function filler(): InventoryRow[] {
+  const r = rng(42)
+  const out: InventoryRow[] = []
+  for (const m of MATERIALS) {
+    for (const f of FORMS) {
+      if (r() < 0.45) continue
+      const size = Math.round(Math.pow(10, 1 + r() * 8.5))
+      out.push(row(`${m} ${f}`, r() < 0.04 ? 0 : size, 'item', r() < 0.55))
+    }
+    if (r() < 0.7) out.push(row(`Molten ${m}`, Math.round(Math.pow(10, 3 + r() * 6.5)), 'fluid', r() < 0.6))
+  }
+  return out
+}
+
+// Two drops are applied on top of the base inventory in the "busy" sample.
+// The sample's own numbers for HAND rows win over the live copy.
+function baseInventory(): InventoryRow[] {
+  if (LIVE.length === 0) return [...HAND, ...filler()]
+  const hand = new Set(HAND.map((r) => r.item_key))
+  return [...HAND, ...LIVE.filter((r) => !hand.has(r.item_key))]
+}
+
+// -------------------------------------------------------------------- crafts
+
+const CRAFTS_BUSY: CraftRow[] = [
+  { craft_id: 101, output_label: 'Molten Dragonblood', remaining_size: 48_112_640, stuck_count: 9 },
+  { craft_id: 102, output_label: 'Dyson Swarm Ground Unit', remaining_size: 48, stuck_count: 31 },
+  { craft_id: 103, output_label: 'Black Hole Seed', remaining_size: 2, stuck_count: 0 },
+  { craft_id: 104, output_label: 'Eternal Magnetic Chassis', remaining_size: 16, stuck_count: 3 },
+  { craft_id: 105, output_label: 'Hypogen Ingot', remaining_size: 256, stuck_count: 1 },
+  { craft_id: 106, output_label: 'Neutronium Plate', remaining_size: 1_024, stuck_count: 0 },
+  {
+    craft_id: 107,
+    output_label: 'Transcendentally Amplified Magnetic Confinement Field Generator Casing (Mk. III, Tier 14)',
+    remaining_size: 6,
+    stuck_count: 5,
+  },
+]
+const CRAFTS_QUIET: CraftRow[] = [
+  { craft_id: 103, output_label: 'Black Hole Seed', remaining_size: 2, stuck_count: 0 },
+  { craft_id: 104, output_label: 'Eternal Magnetic Chassis', remaining_size: 16, stuck_count: 1 },
+  { craft_id: 106, output_label: 'Neutronium Plate', remaining_size: 1_024, stuck_count: 0 },
+]
+
+const DETAIL: Record<number, CraftDetailResponse> = {
+  // Waiting on a pending fluid that is not arriving
+  101: {
+    pending: [
+      { label: 'Molten Draconium', size: 7_200_000, unchanged: true },
+      { label: 'Liquid Helium', size: 1_000_000 },
+    ],
+    active: [
+      { label: 'Draconium Dust', size: 1_024 },
+      { label: 'Oxygen Gas', size: 48_000 },
+    ],
+  },
+  // Stuck on GregTech intermediates that are not being produced
+  102: {
+    pending: [
+      { label: 'Eternal Magnetic Chassis', size: 16, unchanged: true },
+      { label: 'Hypogen Ingot', size: 192, unchanged: true },
+      { label: 'Quantum Processor', size: 96 },
+    ],
+    active: [{ label: 'Neutronium Plate', size: 48 }],
+  },
+  107: {
+    pending: [{ label: 'Mutated Living Solder', size: 3_000, unchanged: true }],
+    active: [{ label: 'Neutronium Gear', size: 12 }],
+  },
+}
+
+export function craftDetail(id: number): CraftDetailResponse {
+  if (DETAIL[id]) return DETAIL[id]
+  const r = rng(id)
+  const pool = ['Draconium Dust', 'Molten Draconium', 'Neutronium Gear', 'Gold Nanites', 'Proteus Stone Dust', 'Oxygen Gas', 'Quantum Processor']
+  const pick = () => pool[Math.floor(r() * pool.length)]
+  const mk = (n: number) =>
+    Array.from({ length: n }, () => ({ label: pick(), size: Math.round(Math.pow(10, r() * 6)) })).filter(
+      (v, i, a) => a.findIndex((x) => x.label === v.label) === i,
+    )
+  return { active: mk(2 + Math.floor(r() * 2)), pending: id === 103 ? [] : mk(1 + Math.floor(r() * 3)) }
+}
+
+// --------------------------------------------------------------- the "server"
+
+export interface MockServer {
+  summary: SummaryResponse
+  crafts: CraftsResponse
+  completed: CompletedCraftsResponse
+  drops: DropsResponse
+  totalsHistory: TotalsHistoryResponse
+  inventoryRows: InventoryRow[]
+  stuckThreshold: number
+}
+
+function busyDrops(now: number, rows: InventoryRow[]): Drop[] {
+  const spec: [string, number][] = [
+    ['Molten SpaceTime', 91_200_000],
+    ['Eternal Magnetic Chassis', 14],
+    ['Mutated Living Solder', 4_810_000_000],
+    ['Proteus Stone Dust', 68_900_000_000],
+  ]
+  const drops: Drop[] = []
+  for (const [label, before] of spec) {
+    const r = rows.find((x) => x.label === label)!
+    drops.push({
+      item_key: r.item_key,
+      label,
+      kind: r.kind,
+      before,
+      after: r.size,
+      pct_change: Math.round(((r.size - before) / before) * 1000) / 10,
+      before_at: iso(now - 2 * HOUR),
+      after_at: iso(now - 6 * MIN),
+    })
+  }
+  return drops
+}
+
+export function buildServer(scenario: Scenario, now: number): MockServer {
+  const rows = baseInventory()
+  const busy = scenario === 'busy' || scenario === 'stale'
+  const crafts = busy ? CRAFTS_BUSY : scenario === 'quiet' ? CRAFTS_QUIET : []
+  const drops = busy ? busyDrops(now, rows) : []
+  const completed = busy
+    ? [
+        { output_label: 'Gold Nanites', last_remaining_size: 64, completed_at: iso(now - 24 * MIN) },
+        { output_label: 'Raw Starlight Catalyst', last_remaining_size: 8, completed_at: iso(now - 47 * MIN) },
+        { output_label: 'Molten Shirabon', last_remaining_size: 1_440_000, completed_at: iso(now - 52 * MIN) },
+      ]
+    : []
+  const craftsAt = scenario === 'stale' ? now - 14 * MIN : now - 38_000
+  const invAt = now - 3.2 * MIN
+  const threshold = 5
+  const stuck = crafts.filter((c) => c.stuck_count >= threshold).length
+  const totals = {
+    items_in_stock: rows.filter((r) => r.kind === 'item' && r.size > 0).length + (LIVE.length ? 0 : 3880),
+    fluids_in_stock: rows.filter((r) => r.kind === 'fluid' && r.size > 0).length + (LIVE.length ? 0 : 365),
+    craftables: rows.filter((r) => r.craftable).length + (LIVE.length ? 0 : 4720),
+  }
+  return {
+    summary: {
+      status: 'Success',
+      crafts_updated_at: iso(craftsAt),
+      inventory_updated_at: iso(invAt),
+      stuck_threshold: threshold,
+      totals,
+      counts: { crafts_in_progress: crafts.length, stuck, completed_last_hour: completed.length, drops: drops.length },
+    },
+    crafts: { status: 'Success', updated_at: iso(craftsAt), data: crafts },
+    completed: { status: 'Success', hours: 1, data: completed },
+    drops: { status: 'Success', ratio: 0.25, window_hours: 1, data: drops },
+    totalsHistory: totalsHistory(totals, now),
+    inventoryRows: rows,
+    stuckThreshold: threshold,
+  }
+}
+
+// ----------------------------------------------------------------- endpoints
+
+export interface InventoryQuery {
+  search: string
+  kind: Kind | 'all'
+  sort: 'label' | 'size'
+  order: 'asc' | 'desc'
+  include_empty: boolean
+  page: number
+  page_size: number
+}
+
+export function queryInventory(s: MockServer, q: InventoryQuery): InventoryResponse {
+  const needle = q.search.trim().toLowerCase()
+  let list = s.inventoryRows.filter(
+    (r) =>
+      (q.kind === 'all' || r.kind === q.kind) &&
+      (q.include_empty ? r.size > 0 || r.craftable : r.size > 0) &&
+      (!needle || r.label.toLowerCase().includes(needle) || r.name.toLowerCase().includes(needle)),
+  )
+  const dir = q.order === 'asc' ? 1 : -1
+  list = [...list].sort((a, b) => {
+    if (q.sort === 'size') {
+      // /inventory mixes units (items = count, fluids = mB); group by kind so
+      // sorting by amount never compares a count with millibuckets.
+      if (a.kind !== b.kind) return a.kind === 'item' ? -1 : 1
+      return (a.size - b.size) * dir || a.label.localeCompare(b.label)
+    }
+    return a.label.localeCompare(b.label) * dir
+  })
+  return {
+    status: 'Success',
+    updated_at: s.summary.inventory_updated_at,
+    total: list.length,
+    page: q.page,
+    page_size: q.page_size,
+    items: list.slice((q.page - 1) * q.page_size, q.page * q.page_size),
+  }
+}
+
+function hourStart(now: number) {
+  return Math.floor(now / HOUR) * HOUR
+}
+const HOURS = 168
+
+function totalsHistory(cur: MockServer['summary']['totals'], now: number): TotalsHistoryResponse {
+  const r = rng(7)
+  const h0 = hourStart(now)
+  const walk = (end: number, vol: number, drift: number) => {
+    const v: number[] = new Array(HOURS)
+    v[HOURS - 1] = end
+    for (let i = HOURS - 2; i >= 0; i--) v[i] = Math.max(1, Math.round(v[i + 1] * (1 + (r() - 0.5) * vol - drift)))
+    return v
+  }
+  const a = walk(cur.items_in_stock, 0.012, 0.0003)
+  const b = walk(cur.fluids_in_stock, 0.02, 0.0001)
+  const c = walk(cur.craftables, 0.004, 0.0006)
+  const points: TotalsPoint[] = a.map((_, i) => ({
+    t: iso(h0 - (HOURS - 1 - i) * HOUR),
+    items_in_stock: a[i],
+    fluids_in_stock: b[i],
+    craftables: c[i],
+  }))
+  return { status: 'Success', days: 7, points }
+}
+
+export function itemHistory(s: MockServer, itemKey: string, now: number): ItemHistoryResponse {
+  const item = s.inventoryRows.find((x) => x.item_key === itemKey)!
+  const drop = s.drops.data.find((d) => d.item_key === itemKey)
+  const r = rng(hash(itemKey))
+  const h0 = hourStart(now)
+  const v: number[] = new Array(HOURS)
+  v[HOURS - 1] = item.size
+  // A drop landed within the last hour or two; the walk starts from `before`.
+  v[HOURS - 2] = drop ? drop.before : item.size
+  const volatility = item.size > 0 ? 0.04 + r() * 0.1 : 0
+  for (let i = HOURS - 3; i >= 0; i--) {
+    // Most hours nothing changes (the server stores changes only).
+    const base = v[i + 1]
+    v[i] = r() < 0.55 ? base : Math.max(0, Math.round(base * (1 + (r() - 0.5) * 2 * volatility)))
+  }
+  if (item.size === 0) v.fill(0)
+  const pts: HistoryPoint[] = []
+  for (let i = 0; i < HOURS; i++) {
+    if (i === 0 || v[i] !== v[i - 1]) pts.push({ t: iso(h0 - (HOURS - 1 - i) * HOUR), size: v[i] })
+  }
+  return { status: 'Success', item_key: itemKey, label: item.label, kind: item.kind, days: 7, points: pts }
+}

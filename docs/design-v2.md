@@ -161,6 +161,71 @@ Other probe facts:
   - The script now keeps the upload as state across loops. It sends chunks, and finally the commit, only while the loop is under `SEND_BUDGET` seconds, and continues next loop. It never starts a new `begin` while an upload is open.
   - Known limits: the budget caps when a request *starts*, not when it ends, so a single very slow request can still overrun. `computer.uptime()` and `os.sleep` count game time, so server lag (TPS below 20) stretches every loop in real seconds.
 
+## 5b. Dashboard (phase 3, owner decisions 2026-12-06)
+
+Order agreed: split app.py (done, f631be5), then the dashboard, then request/cancel (phase 2) later.
+
+**What the page shows**
+- Crafts in progress.
+- Stuck crafts.
+- Inventory: headline totals (items in stock, fluids in stock, craftables) plus a searchable list.
+- Inventory over time.
+
+**Highlights**
+- Stuck crafts.
+- Crafts completed in the last hour.
+- Items with a significant drop.
+
+**Inventory history** (reverses the 2026-12-05 "no inventory history" decision, which was owner-approved):
+- Hourly, per item, changes only, kept 7 days.
+- On the first commit in a new UTC hour, the server compares every row of the new snapshot with each key's latest recorded amount. It writes a row only for new keys, changed amounts, and keys that vanished (recorded as 0).
+- It also writes one totals row per hour: items in stock, fluids in stock, craftables.
+- Pruning deletes rows older than 7 days, except the newest row per key, so unchanged items keep their baseline.
+- **Size:** worst case is every stocked item changing every hour, about 4,216 x 168 = about 700k rows, roughly 70-100 MB. The realistic size is a fraction of that, within the 500 MB free tier. The owner's fallback, if this turns out too big, is daily instead of hourly.
+- The crafts table's own size is still unchecked; the owner should look at the Supabase database size.
+
+**Significant drop:**
+- Rule: a fall of 25% or more within 1 hour.
+- The current snapshot is compared with the amount recorded at the latest hourly point at least 1 hour old. With hourly points, the window is effectively 1-2 hours.
+- A minimum previous amount filters noise (e.g. 4 -> 2).
+- Ratio, window and minimum are configurable by env (`DROP_ALERT_RATIO=0.25`, `DROP_ALERT_WINDOW_HOURS=1`, `DROP_ALERT_MIN_SIZE`). The minimum's default is still to be decided; it may differ for items and fluids (mB).
+
+**Completed crafts:**
+- The game only reports crafts in progress. So when `/update-crafts` arrives, a craft label present in the previous batch (within the 70 s window) but absent now is recorded as completed, with its last remaining size and the time.
+- A cancelled craft looks identical; the page should say "finished or cancelled" where it matters.
+- No completion is recorded across a gap over 70 s, because the previous batch is stale.
+- Highlighted for 1 hour, the same view for everyone. Kept 14 days like crafts.
+
+**Stuck:** `stuck_count` at or above a threshold (default 5, i.e. about 5 minutes unchanged), configurable.
+
+**New read endpoints** (planned, names may change in review):
+- a dashboard summary (totals, counts, highlights);
+- completed crafts;
+- drops;
+- one item's history;
+- totals history.
+
+**Units:** all charts and lists branch on `kind`, because fluids are in mB.
+
+**Craft sub-item retention (owner, 2026-12-06):**
+- **Measured:** Supabase used 200 MB of 500. Of that, `pending_items` was 135 MB, `active_items` 22 MB, `crafts` 12 MB, and `inventory_items` only 4.7 MB.
+- **Decided:** keep pending/active sub-items for 2 days (the owner said even 1 is fine), while crafts keep their 14 days. The setting is `SUBITEM_RETENTION_DAYS`, default 2. Old crafts will then show no sub-items.
+- **Rollout:**
+  - The first trim deletes roughly 85% of about 160 MB of rows. Running that inside a `/update-crafts` request could time out and roll back every minute.
+  - So the owner runs the one-time DELETE in the Supabase SQL editor before the deploy. The code then trims only a minute's worth per post.
+  - Postgres reuses the freed space but doesn't hand it back, so the dashboard's size figure only drops after a `VACUUM FULL` of those tables. That's optional, and it briefly locks the tables.
+
+**Identity vs display (owner, 2026-12-07):**
+- `item_key` is the unique identifier everywhere, crafts included: the craft output and every pending/active sub-item. The label is for display only.
+- This needs the script to send name/damage (and fluid name) for craft outputs and sub-items, plus new nullable key columns on `crafts`, `pending_items` and `active_items`. Old rows have no key; the dashboard falls back to the label for those.
+- It ships with the dashboard backend.
+
+**Icons (2026-12-07):**
+- Source: the owner's copy of the gtnh-craft-monitor-data release `gtnh-data-2.9.2` (github.com/Maselkov/gtnh-craft-monitor-data). Its notes say the icons are renders of textures owned by Minecraft and the mod authors, outside that project's license. The repo has no license file.
+- `icons_lookup.json` maps `name:damage` → file (also by key+label, fluid name, and label). It covers 7,327 of 7,347 live entries.
+- A subset of about 7k icons (≈38 MB) is enough for the base. The full set is about 64k icons (`images.zip` ≈355 MB).
+- Hosting (owner, 2026-12-07): the subset is committed in `gtnh-dashboard/public/icons/` and served by Vercel. `tools/build_icons.py` rebuilds it (re-run when new items appear; until then they show a placeholder). The credits are in the README and in the page footer.
+
 ## 6. Login (for request and cancel)
 
 **(decided)** One shared control key, no accounts, no registration. Everything else stays public.
