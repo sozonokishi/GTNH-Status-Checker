@@ -73,7 +73,7 @@ A snapshot only replaces the current inventory once every chunk has arrived, so 
 2. `POST /inventory/chunk` with `{"snapshot_id", "seq", "items": [...]}`, repeated
 3. `POST /inventory/commit` with `{"snapshot_id", "chunks", "items"}` → the server checks the counts match, then swaps the snapshot in and deletes the previous one.
 
-Uncommitted snapshots older than 15 minutes are discarded. All three need the write key (`X-API-Key`).
+An uncommitted snapshot stays open until the next `begin` discards it; there is no time limit, because an upload can span several loops (see the rhythm note in 5a). **SUPERSEDED 2026-12-06:** this line used to promise a 15-minute expiry, which the server never enforced. All three need the write key (`X-API-Key`).
 
 ### 4.3 Bad-read guard
 
@@ -98,11 +98,28 @@ Current inventory only, no history. **(decided)** About 4100 rows, replaced ever
 
 `probe_craftables.lua` checks this assumption in-game (sampled coverage, `getStack()` cost). If craftables turn out to be missing from the inventory list, a separate craftables upload is added back.
 
+**Probe result (run 2026-12-06):** items are covered and fluid recipes are not.
+- `getCraftables()` returned 5184 recipes and the inventory read flagged 4798 craftable.
+- Of 208 sampled recipes, 192 were in the inventory list as craftable. None were present without the craftable flag, and 16 were missing entirely.
+- All 16 missing were fluids (e.g. `molten.holmium`, `nitricacid`, `plasma.neon`, reported with damage -1). Scaled up, about 400 fluid recipes are missing from `/craftables`.
+- `getStack()` cost 0.053 s each, so reading all 5184 would take about 270 s.
+- Open question for the owner: are fluid recipes needed in the request picker? If so, the next step is a probe of `getFluidsInNetwork()` (does it flag craftable fluids?) before designing anything.
+- **Fluid check (owner, in-game REPL, 2026-12-06):** `getFluidsInNetwork()` returned 521 fluids: 392 in stock and 386 flagged `isCraftable`.
+  - The fields are `name`, `label`, `amount` (= `size`, in mB), `isCraftable`, `hasTag` and `id`. Craftable fluids with nothing stored appear with `amount=0`.
+  - All 4 tested probe-missing fluids were present and craftable.
+  - 4798 craftable items + 386 craftable fluids = 5184, which exactly matches `getCraftables()`. Items plus fluids together cover every recipe.
+
+Other probe facts:
+- `getItemsInNetwork()` took 0.15 s this run; it took about 1.5 s on 2026-11-12.
+- `json.encode` of 500 slim entries took under one tick (54 KB).
+- All 556 tags are gzip binary, so base64 is required.
+- Because encoding is fast, the about 60 s inventory upload (14 chunks, roughly 4 s each) is spent on the network round trip (OC internet card, Render, Supabase), not in Lua. The server inserts each chunk with a single executemany.
+
 ## 5a. Phase 1 server contract (details)
 
 - Write endpoints (`/inventory/begin|chunk|commit`) use the same `X-API-Key` check as `/update-crafts` (shared helper; 503 if unset, 401 if wrong).
 - Every JSON reply has `"status": "Success"` or `"status": "Error"` plus `"message"`. Malformed bodies get 400, never 500.
-- `begin`: discards any uncommitted snapshot older than 15 minutes, and any other open (uncommitted) snapshot, then returns `{"status": "Success", "snapshot_id": n}`.
+- `begin`: discards every open (uncommitted) snapshot, then returns `{"status": "Success", "snapshot_id": n}`.
 - `chunk`: `{"snapshot_id", "seq", "items"}`. `seq` starts at 0. Re-sending the same `seq` replaces that chunk's rows (safe to retry). Rejected if the snapshot is unknown, committed, or discarded.
 - `commit`: `{"snapshot_id", "chunks", "items", "force"?}`. Checks that chunks `0..chunks-1` all arrived and that the row total equals `items`. Then, in one transaction, marks it current and deletes the previous snapshot's rows. Reply includes `item_count` and `in_stock_count`.
 - `item_key` = `name:damage` when there is no tag, else `name:damage:` + the first 12 hex characters of sha1(tag string).
@@ -110,6 +127,9 @@ Current inventory only, no history. **(decided)** About 4100 rows, replaced ever
 - New tables only, created by `db.create_all()`. The existing `crafts` tables are not touched, so no migration is needed in phase 1.
 - Timestamps stored as naive UTC.
 - **Craft-post rhythm (added after review, 2026-12-05):** the server links consecutive craft posts only if they are at most 70 s apart (that is how `stuck_count` grows). The script therefore sleeps `60 s minus the time the loop took`, so a 5-minute inventory upload never delays the next craft post.
+  - **SUPERSEDED 2026-12-06:** this was not enough. Live, the upload took about 60 s by itself, so there was nothing left to subtract, and one craft post every 5 minutes landed past 70 s.
+  - The script now keeps the upload as state across loops. It sends chunks, and finally the commit, only while the loop is under `SEND_BUDGET` seconds, and continues next loop. It never starts a new `begin` while an upload is open.
+  - Known limits: the budget caps when a request *starts*, not when it ends, so a single very slow request can still overrun. `computer.uptime()` and `os.sleep` count game time, so server lag (TPS below 20) stretches every loop in real seconds.
 
 ## 6. Login (for request and cancel)
 

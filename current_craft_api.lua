@@ -17,6 +17,8 @@ local API_KEY_FILE = "/home/craft_api.key"
 local INVENTORY_INTERVAL = 300 --seconds between inventory uploads (5 minutes)
 local CHUNK_SIZE = 500         --entries per /inventory/chunk request
 local CHUNK_RETRIES = 2        --extra tries for a failed chunk
+local SEND_BUDGET = 30         --no new inventory request starts later than this many seconds into a loop;
+                               --the rest of the upload continues next loop, so craft posts stay 60 s apart
 local DROP_LIMIT = 0.5         --an in-stock count below 50% of the last upload looks like a bad read
 local MAX_SKIPS = 3            --after this many skipped uploads in a row, upload with force=true
 
@@ -156,36 +158,16 @@ local function postJson(url, tbl)
     return decoded
 end
 
-local function uploadInventory(items, force)
-    local snapshotId = postJson(INVENTORY_BEGIN, {}).snapshot_id
-    local chunks = 0
-    for first = 1, #items, CHUNK_SIZE do
-        local list = {}
-        for i = first, math.min(first + CHUNK_SIZE - 1, #items) do
-            list[#list + 1] = items[i]
-        end
-        local body = {["snapshot_id"]=snapshotId, ["seq"]=chunks, ["items"]=list}
-        local attempt = 0
-        while true do
-            local ok, err = pcall(postJson, INVENTORY_CHUNK, body)
-            if ok then break end
-            attempt = attempt + 1
-            if attempt > CHUNK_RETRIES then
-                error("chunk " .. chunks .. " failed: " .. tostring(err))
-            end
-            os.sleep(1)
-        end
-        chunks = chunks + 1
-        os.sleep(0)
-    end
-    postJson(INVENTORY_COMMIT,
-        {["snapshot_id"]=snapshotId, ["chunks"]=chunks, ["items"]=#items, ["force"]=force and true or false})
-end
-
 local lastInStock = nil --in-stock count of the last successful upload (kept in memory only)
 local skippedUploads = 0
+local nextInventoryAt = 0 --uptime of the next upload; 0 means on the first loop
+--The upload in progress, or nil. One upload takes about 14 chunks of ~4 s each (network time, measured
+--2026-12-06), too long for one 60 s loop, so it is spread over several loops. The server keeps the
+--snapshot open between requests, and the dashboard keeps showing the previous one until the commit.
+local upload = nil
 
-local function inventoryCycle()
+--Reads the inventory, runs the bad-read guard and opens a snapshot. Returns the new upload, or nil if skipped.
+local function startUpload()
     local items, inStock = readInventory()
     if lastInStock and inStock < lastInStock * DROP_LIMIT then
         --looks like a bad read: wait and read once more
@@ -195,30 +177,82 @@ local function inventoryCycle()
         if inStock < lastInStock * DROP_LIMIT and skippedUploads < MAX_SKIPS then
             skippedUploads = skippedUploads + 1
             print("Inventory: still low (" .. inStock .. "), skipped upload " .. skippedUploads .. "/" .. MAX_SKIPS)
-            return
+            return nil
         end
     end
     --after MAX_SKIPS skips in a row it is probably a real big withdrawal: let it through
     local force = skippedUploads >= MAX_SKIPS
-    local ok, err = pcall(uploadInventory, items, force)
+    local snapshotId = postJson(INVENTORY_BEGIN, {}).snapshot_id
+    return {items=items, inStock=inStock, force=force, snapshotId=snapshotId,
+            seq=0, first=1, failures=0, loops=0, sendTime=0, maxChunk=0}
+end
+
+local function commitUpload(u)
+    local ok, err = pcall(postJson, INVENTORY_COMMIT,
+        {["snapshot_id"]=u.snapshotId, ["chunks"]=u.seq, ["items"]=#u.items, ["force"]=u.force and true or false})
     if not ok then
         --The server runs the same 50% check against its own last snapshot (status "Refused", reason "drop_guard").
         --After a restart this script has no last count, so a server refusal counts as a skip too;
         --otherwise a real big drop would be refused forever.
         local msg = tostring(err)
-        if not force and msg:find("drop_guard", 1, true) then
+        if not u.force and msg:find("drop_guard", 1, true) then
             skippedUploads = skippedUploads + 1
             print("Inventory: server refused a big drop, skipped upload " .. skippedUploads .. "/" .. MAX_SKIPS)
             return
         end
         error(err, 0)
     end
-    lastInStock = inStock
+    lastInStock = u.inStock
     skippedUploads = 0
-    print("Inventory uploaded: " .. #items .. " items" .. (force and " (forced)" or ""))
+    print(string.format("Inventory uploaded: %d items in %d chunks over %d loop(s), avg %.1fs / max %.1fs per chunk%s",
+        #u.items, u.seq, u.loops, u.seq > 0 and u.sendTime / u.seq or 0, u.maxChunk, u.force and " (forced)" or ""))
 end
 
-local nextInventoryAt = 0 --uptime of the next upload; 0 means on the first loop
+--Called once per loop. Starts an upload when one is due, then sends chunks (and finally the commit)
+--until SEND_BUDGET seconds of this loop have passed.
+local function inventoryStep(loopStart)
+    if upload == nil then
+        if computer.uptime() < nextInventoryAt then return end
+        nextInventoryAt = computer.uptime() + INVENTORY_INTERVAL
+        upload = startUpload()
+        if upload == nil then return end
+    end
+    local u = upload
+    local total = math.ceil(#u.items / CHUNK_SIZE)
+    u.loops = u.loops + 1
+    while computer.uptime() - loopStart < SEND_BUDGET do
+        if u.first > #u.items then
+            upload = nil --cleared first, so a failed commit never leaves a half-finished upload behind
+            commitUpload(u)
+            return
+        end
+        local list = {}
+        for i = u.first, math.min(u.first + CHUNK_SIZE - 1, #u.items) do
+            list[#list + 1] = u.items[i]
+        end
+        local t0 = computer.uptime()
+        local ok, err = pcall(postJson, INVENTORY_CHUNK, {["snapshot_id"]=u.snapshotId, ["seq"]=u.seq, ["items"]=list})
+        local took = computer.uptime() - t0
+        if ok then
+            u.sendTime = u.sendTime + took
+            u.maxChunk = math.max(u.maxChunk, took)
+            u.seq = u.seq + 1
+            u.first = u.first + CHUNK_SIZE
+            u.failures = 0
+            os.sleep(0)
+        else
+            u.failures = u.failures + 1
+            if u.failures > CHUNK_RETRIES then
+                upload = nil
+                error("chunk " .. u.seq .. " failed: " .. tostring(err), 0)
+            end
+            if computer.uptime() - loopStart < SEND_BUDGET then
+                os.sleep(1) --short pause before retrying; skipped when the retry waits for next loop anyway
+            end
+        end
+    end
+    print(string.format("Inventory: %d/%d chunks sent, continuing next loop", u.seq, total))
+end
 
 
 --Main script
@@ -239,15 +273,13 @@ while true do
     end
 
     --Inventory runs after the craft post; nothing in it may stop this loop
-    if computer.uptime() >= nextInventoryAt then
-        nextInventoryAt = computer.uptime() + INVENTORY_INTERVAL
-        local ok, err = pcall(inventoryCycle)
-        if not ok then
-            print("Inventory ERROR: " .. tostring(err))
-        end
+    local ok, err = pcall(inventoryStep, loopStart)
+    if not ok then
+        upload = nil --give up on this upload; the next one starts at the next 5-minute mark
+        print("Inventory ERROR: " .. tostring(err))
     end
 
-    --Sleep only what is left of the 60 s, so the inventory upload doesn't push the next craft post
+    --Sleep only what is left of the 60 s, so inventory work doesn't push the next craft post
     --past the server's 70 s window (that would reset every craft's stuck count).
     os.sleep(math.max(1, 60 - (computer.uptime() - loopStart)))
 end
