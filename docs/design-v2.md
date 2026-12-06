@@ -63,7 +63,7 @@ dashboard ──POST /commands (logged in)─▶ server (queued until the script
 
 - `size` may be 0 only when `craftable` is true.
 - `tag`: the raw NBT `tag` string is binary (gzip bytes), which JSON can't carry, so the script sends it **base64-encoded**, or `null` when the entry has no tag. The server never decodes it; it only hashes it for identity.
-- Sent in chunks of up to 500 entries (the script yields between chunks so the in-game computer never runs too long without yielding). The server refuses chunks over 1000 entries and request bodies over 2 MB.
+- Sent in chunks of up to 1000 entries (500 until 2026-12-06) (the script yields between chunks so the in-game computer never runs too long without yielding). The server refuses chunks over 1000 entries and request bodies over 2 MB.
 
 ### 4.2 Upload protocol
 
@@ -114,6 +114,7 @@ Other probe facts:
 - `json.encode` of 500 slim entries took under one tick (54 KB).
 - All 556 tags are gzip binary, so base64 is required.
 - Because encoding is fast, the about 60 s inventory upload (14 chunks, roughly 4 s each) is spent on the network round trip (OC internet card, Render, Supabase), not in Lua. The server inserts each chunk with a single executemany.
+- **Chunk size test (2026-12-06, in-game):** 500 items per chunk gave 5 chunks per 30 s budget (~6 s each); 1000 gave 3 (~10 s each). That fits roughly 2 s fixed cost per request plus ~8 ms per item, so the time is mostly per item, not per round trip. **SUPERSEDED:** the line above blaming round trips. The per-item cost could be OC upload, Render CPU or the Supabase insert; it is not yet split. A server-reported time per chunk would split it. Chunk size is now 1000, the server's cap. Going higher isn't worth a server change.
 
 ## 5a. Phase 1 server contract (details)
 
