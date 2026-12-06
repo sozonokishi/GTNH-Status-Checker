@@ -2,6 +2,7 @@ import { useRef, useState } from 'react'
 import { exact, modName, slotAmount } from './format'
 import { iconUrl, placeholder } from './icons'
 import type { Kind } from './types'
+import { McText, plain } from './mcText'
 
 // The single place that decides how an item or fluid icon looks.
 export function ItemIcon({ itemKey, label }: { itemKey: string; label: string }) {
@@ -82,7 +83,7 @@ export default function Slot({ itemKey, label, size, kind = 'item', craftable, n
       {onClick ? (
         <button
           className={cls}
-          aria-label={`${label}, ${exact(size, kind)}`}
+          aria-label={`${plain(label)}, ${exact(size, kind)}`}
           onClick={() => {
             if (long.current) long.current = false
             else {
@@ -98,7 +99,9 @@ export default function Slot({ itemKey, label, size, kind = 'item', craftable, n
       )}
       {tip && (
         <span className="tip" role="tooltip" style={{ left: tip.x, top: tip.y, transform: tip.above ? 'translateY(-100%)' : undefined }}>
-          <span className="t-name">{label}</span>
+          <span className="t-name">
+            <McText text={label} />
+          </span>
           <span className="t-amt">{empty ? 'Not in stock' : exact(size, kind)}</span>
           <span className="t-meta">{note ?? [craftable ? 'Craftable' : '', kind === 'fluid' ? 'Fluid' : ''].filter(Boolean).join(' / ')}</span>
           {mod && <span className="t-mod">{mod}</span>}

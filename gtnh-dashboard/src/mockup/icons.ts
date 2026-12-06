@@ -28,8 +28,9 @@ export async function loadIcons(): Promise<void> {
 
 export function iconUrl(itemKey: string, label?: string): string | undefined {
   const p = manifest.keys[itemKey] ?? (label ? manifest.labels[label] : undefined)
-  // encode each folder/file name: some contain spaces, and a '#' or '?' would cut the URL short
-  return p ? BASE + p.split('/').map(encodeURIComponent).join('/') : undefined
+  // Encode only what breaks a URL: spaces and '%' (encodeURI), plus '#' and '?'.
+  // Don't encode ',' or '=': Vite's dev server doesn't decode %2C/%3D in file names.
+  return p ? BASE + encodeURI(p).replace(/#/g, '%23').replace(/\?/g, '%3F') : undefined
 }
 
 function hash(s: string): number {

@@ -26,8 +26,8 @@ The old page's orange `#b66b49` can survive as a small brand mark only. It is no
 
 ## Shape and depth
 - Border radius is 0 everywhere.
-- **Bevel**, for buttons and slots: an inset light top-left plus a dark bottom-right, e.g. `box-shadow: inset 1px 1px 0 #4a4c54, inset -1px -1px 0 #17191d`. A primary button gets `inset 0 1px 0 rgba(255,255,255,.4)` instead.
-- No drop shadows or gradients. The background may have a faint dot grid, like the reference canvas, at very low contrast.
+- **Bevel**, for buttons (not slots): an inset light top-left plus a dark bottom-right, e.g. `box-shadow: inset 1px 1px 0 #4a4c54, inset -1px -1px 0 #17191d`. A primary button gets `inset 0 1px 0 rgba(255,255,255,.4)` instead.
+- No drop shadows or gradients. The page background is plain: the owner tried the faint dot grid and dropped it (2026-12-07).
 
 ## Type
 - UI text: Inter, falling back to system-ui; body 14px, small labels 12px.
@@ -35,13 +35,13 @@ The old page's orange `#b66b49` can survive as a small brand mark only. It is no
 - Numbers use tabular figures.
 
 ## Item and fluid slots (the core visual)
-- **Square slot:** a sunken well with a bevel, and the icon centred at 32px, or 48px on the inventory grid. Use `image-rendering: pixelated`.
+- **Flat slot** (owner, 2026-12-07, after trying bevelled wells): no well, border or bevel; icons sit on the panel like gtnhplanner's item list. Slots are 40px with the icon at 32px (half the 64px files, so pixel art stays sharp). Hover raises the background; the selected item gets a 1px cyan outline. Fluids get a short blue tick top-left.
 - **Amount** goes bottom-right in the pixel font, white with a 1px dark text shadow, as in-game: `36k`, `449M`, `5.6G`, `4.5P`. Use the in-game style k / M / G / T / P, at most 3 significant digits.
 - Craftable with nothing stored shows **`Craft`** in the corner, as in the AE2 terminal.
 - Fluids use the same slot, with the amount in mB in the same compact style.
 - **Tooltip on hover or focus** (on long-press on touch) follows the in-game style:
   - near-black background with a 1px purple border (`#2a0b5c`-ish) and square corners;
-  - line 1: the name, white;
+  - line 1: the name, white, with Minecraft `§` colour codes shown in their game colours (they're ignored for search and sort);
   - line 2: the exact amount with separators, and "mB" for fluids;
   - line 3: muted text, e.g. "Craftable" and "Fluid";
   - last line: the mod name in blue italic, from the key prefix (e.g. `gregtech` becomes "GregTech"), when known.

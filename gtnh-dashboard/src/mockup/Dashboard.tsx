@@ -1,10 +1,11 @@
-import { Fragment, useEffect, useMemo, useState } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import LineChart from './Chart'
 import { ago, amount, compact, exact, stuckColor } from './format'
 import { buildServer, craftDetail, itemHistory, queryInventory } from './mockData'
 import type { MockServer, Scenario } from './mockData'
 import Slot from './Slot'
 import type { CraftRow, Kind, SubItem } from './types'
+import { McText, plain } from './mcText'
 
 const SCENARIOS: { id: Scenario; label: string }[] = [
   { id: 'busy', label: 'Busy' },
@@ -13,7 +14,6 @@ const SCENARIOS: { id: Scenario; label: string }[] = [
   { id: 'stale', label: 'Feed stopped' },
 ]
 const STALE_AFTER_MS = 3 * 60_000
-const PAGE_SIZE = 72
 const CYAN = '#22d3ee'
 
 function useNow(everyMs = 5000) {
@@ -23,6 +23,30 @@ function useNow(everyMs = 5000) {
     return () => clearInterval(id)
   }, [everyMs])
   return now
+}
+
+// The three pages live in the URL hash (#/crafts), so refresh and Back work without a router.
+type Page = 'dashboard' | 'crafts' | 'inventory'
+const PAGES: { id: Page; label: string }[] = [
+  { id: 'dashboard', label: 'Dashboard' },
+  { id: 'crafts', label: 'Crafts' },
+  { id: 'inventory', label: 'Inventory' },
+]
+function readHash(): Page {
+  const h = window.location.hash.replace(/^#\/?/, '')
+  return (PAGES.find((p) => p.id === h)?.id ?? 'dashboard') as Page
+}
+function useHashPage(): Page {
+  const [page, setPage] = useState<Page>(readHash)
+  useEffect(() => {
+    const on = () => {
+      setPage(readHash())
+      window.scrollTo(0, 0)
+    }
+    window.addEventListener('hashchange', on)
+    return () => window.removeEventListener('hashchange', on)
+  }, [])
+  return page
 }
 
 // Crafts and sub-items come with a label only (no item_key), so their icon key is derived from the label.
@@ -35,38 +59,52 @@ export default function Dashboard() {
   const now = useNow()
   const [expanded, setExpanded] = useState<number | null>(null)
   const [selected, setSelected] = useState<string | null>(null)
+  const page = useHashPage()
 
   // Keep a selection only if it still exists in the chosen sample.
   const sel = selected && server.inventoryRows.some((r) => r.item_key === selected) ? selected : null
 
-  const openItem = (key: string) => {
-    setSelected(key)
-    setTimeout(() => document.getElementById('item-history')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 0)
-  }
+  // Opens the item's history in a modal, so the page doesn't jump.
+  const openItem = (key: string) => setSelected(key)
 
   const craftsAge = now - Date.parse(server.crafts.updated_at ?? '')
   const invAge = now - Date.parse(server.summary.inventory_updated_at ?? '')
   const craftsStale = craftsAge > STALE_AFTER_MS
 
-  return (
-    <div className="page">
-      <div className="mock-bar">
-        <span>MOCKUP - sample data, nothing is live. Sample:</span>
-        <div className="seg" role="group" aria-label="Sample data">
-          {SCENARIOS.map((s) => (
-            <button key={s.id} aria-pressed={scenario === s.id} onClick={() => setScenario(s.id)}>
-              {s.label}
-            </button>
-          ))}
-        </div>
-      </div>
+  const stuckCount = server.crafts.data.filter((c) => c.stuck_count >= server.stuckThreshold).length
+  const pageInfo = PAGES.find((p) => p.id === page)!
 
-      <header className="top">
-        <h1>
+  return (
+    <>
+      <FeedBanner show={craftsStale} feedKey={server.crafts.updated_at} age={ago(craftsAge)} />
+    <div className="app">
+      <nav className="side" aria-label="Pages">
+        <div className="side-brand">
           <i className="brand" aria-hidden />
-          GTNH Craft Dashboard
-        </h1>
-        <div className="updated">
+          <span>GTNH Craft Dashboard</span>
+        </div>
+        <ul className="side-nav">
+          {PAGES.map((p) => {
+            const badge =
+              p.id === 'crafts' ? (stuckCount > 0 ? { n: stuckCount, cls: 'warn', title: `${stuckCount} stuck` } : null)
+              : p.id === 'inventory' ? (server.drops.data.length > 0 ? { n: server.drops.data.length, cls: 'bad', title: `${server.drops.data.length} drops` } : null)
+              : null
+            return (
+              <li key={p.id}>
+                <a href={`#/${p.id}`} aria-current={page === p.id ? 'page' : undefined}>
+                  <span>{p.label}</span>
+                  {p.id === 'crafts' && <small className="count">{server.crafts.data.length}</small>}
+                  {badge && (
+                    <b className={'badge ' + badge.cls} title={badge.title}>
+                      {badge.n}
+                    </b>
+                  )}
+                </a>
+              </li>
+            )
+          })}
+        </ul>
+        <div className="side-foot">
           <span className={craftsStale ? 'bad' : ''}>
             Crafts {ago(craftsAge)} <em>(~60 s)</em>
           </span>
@@ -74,32 +112,95 @@ export default function Dashboard() {
             Inventory {ago(invAge)} <em>(~5 min)</em>
           </span>
         </div>
-      </header>
+      </nav>
 
-      {craftsStale && (
-        <div className="alert" role="alert">
-          The craft feed stopped reporting {ago(craftsAge)}. The in-game script may be down, so everything about crafts below
-          is the last known state, not current.
+      <main className={page === 'inventory' ? 'page wide' : 'page'}>
+        <div className="mock-bar">
+          <span>MOCKUP - sample data, nothing is live. Sample:</span>
+          <div className="seg" role="group" aria-label="Sample data">
+            {SCENARIOS.map((s) => (
+              <button key={s.id} aria-pressed={scenario === s.id} onClick={() => setScenario(s.id)}>
+                {s.label}
+              </button>
+            ))}
+          </div>
         </div>
-      )}
 
-      <Highlights server={server} now={now} stale={craftsStale} onItem={openItem} />
+        <header className="top">
+          <h1>{pageInfo.label}</h1>
+          <div className="updated">
+            <span className={craftsStale ? 'bad' : ''}>
+              Crafts {ago(craftsAge)} <em>(~60 s)</em>
+            </span>
+            <span>
+              Inventory {ago(invAge)} <em>(~5 min)</em>
+            </span>
+          </div>
+        </header>
 
-      <Favorites />
+        {page === 'dashboard' && (
+          <>
+            <Highlights server={server} now={now} stale={craftsStale} onItem={openItem} />
+            <Favorites />
+          </>
+        )}
 
-      <Crafts server={server} expanded={expanded} setExpanded={setExpanded} />
+        {page === 'crafts' && <Crafts server={server} expanded={expanded} setExpanded={setExpanded} />}
 
-      <Inventory server={server} onItem={openItem} selected={sel} base={base} onClear={() => setSelected(null)} />
+        {page === 'inventory' && (
+          <>
+            <Inventory server={server} onItem={openItem} selected={sel} />
+          </>
+        )}
 
-      <Totals server={server} />
+        <footer className="credits">
+          Icons from{' '}
+          <a href="https://github.com/Maselkov/gtnh-craft-monitor-data" target="_blank" rel="noreferrer">
+            gtnh-craft-monitor-data
+          </a>{' '}
+          (GTNH 2.9.2). Textures belong to Mojang and the GTNH mod authors. Not affiliated with Mojang, Microsoft or the GTNH team.
+        </footer>
+      </main>
 
-      <footer className="credits">
-        Icons from{' '}
-        <a href="https://github.com/Maselkov/gtnh-craft-monitor-data" target="_blank" rel="noreferrer">
-          gtnh-craft-monitor-data
-        </a>{' '}
-        (GTNH 2.9.2). Textures belong to Mojang and the GTNH mod authors. Not affiliated with Mojang, Microsoft or the GTNH team.
-      </footer>
+      <ItemModal server={server} base={base} selected={sel} onClose={() => setSelected(null)} />
+    </div>
+    </>
+  )
+}
+
+// Full-width warning across the top of every page while the craft feed is silent.
+// Closing it hides it for this outage only: if the feed comes back and stops again, it shows again.
+// Its height goes into --banner-h so the sticky sidebar sits under it.
+function FeedBanner({ show, feedKey, age }: { show: boolean; feedKey: string | null; age: string }) {
+  const [closedFor, setClosedFor] = useState<string | null | undefined>(undefined)
+  const ref = useRef<HTMLDivElement>(null)
+  const visible = show && closedFor !== feedKey
+  useLayoutEffect(() => {
+    const root = document.documentElement
+    const el = ref.current
+    if (!el) {
+      root.style.setProperty('--banner-h', '0px')
+      return
+    }
+    const set = () => root.style.setProperty('--banner-h', `${el.offsetHeight}px`)
+    set()
+    const ro = new ResizeObserver(set)
+    ro.observe(el)
+    return () => {
+      ro.disconnect()
+      root.style.setProperty('--banner-h', '0px')
+    }
+  }, [visible])
+  if (!visible) return null
+  return (
+    <div className="banner" role="alert" ref={ref}>
+      <span>
+        <b>Craft feed stopped reporting {age}.</b> The in-game script may be down, so crafts shown are the last known state, not
+        current.
+      </span>
+      <button className="banner-x" aria-label="Close this warning" onClick={() => setClosedFor(feedKey)}>
+        ×
+      </button>
     </div>
   )
 }
@@ -168,7 +269,9 @@ function Highlights({
               <li key={c.output_label + c.completed_at} className="hl-row">
                 <Slot itemKey={labelKey(c.output_label)} label={c.output_label} size={c.last_remaining_size} px={32} note="Remaining at last report" />
                 <div className="hl-text">
-                  <span className="name">{c.output_label}</span>
+                  <span className="name">
+                    <McText text={c.output_label} />
+                  </span>
                   <span className="sub2">
                     {compact(c.last_remaining_size)} left at last report, {ago(now - Date.parse(c.completed_at))}
                   </span>
@@ -193,7 +296,9 @@ function Highlights({
                   <button className="hl-row" onClick={() => onItem(d.item_key)}>
                     <Slot itemKey={d.item_key} label={d.label} size={d.after} kind={d.kind} craftable={row?.craftable} name={row?.name} px={32} />
                     <div className="hl-text">
-                      <span className="name">{d.label}</span>
+                      <span className="name">
+                        <McText text={d.label} />
+                      </span>
                       <span className="sub2">
                         <span title={exact(d.before, d.kind)}>{amount(d.before, d.kind)}</span> &rarr;{' '}
                         <span title={exact(d.after, d.kind)}>{amount(d.after, d.kind)}</span>
@@ -220,7 +325,7 @@ function StuckItem({ craft: c }: { craft: CraftRow }) {
         <Slot itemKey={labelKey(c.output_label)} label={c.output_label} size={c.remaining_size} px={32} note="Remaining" />
         <div className="hl-text">
           <span className="name">
-            {open ? '−' : '+'} {c.output_label}
+            {open ? '−' : '+'} <McText text={c.output_label} />
           </span>
           <span className="sub2">{compact(c.remaining_size)} left</span>
         </div>
@@ -293,7 +398,9 @@ function Crafts({
                 >
                   <span className="pm">{open ? '−' : '+'}</span>
                   <Slot itemKey={labelKey(c.output_label)} label={c.output_label} size={c.remaining_size} px={32} note="Remaining" />
-                  <span className="name">{c.output_label}</span>
+                  <span className="name">
+                    <McText text={c.output_label} />
+                  </span>
                   <span className={'cstate' + (isStuck ? ' warn' : '')}>
                     {c.stuck_count === 0 ? 'moving' : isStuck ? `stuck ${c.stuck_count} min` : `${c.stuck_count} min`}
                   </span>
@@ -320,7 +427,9 @@ function SubList({ title, items }: { title: string; items: SubItem[] }) {
       {items.map((s) => (
         <div className={'subrow' + (s.unchanged ? ' unch' : '')} key={s.label}>
           <Slot itemKey={labelKey(s.label)} label={s.label} size={s.size} px={32} note="In this craft" />
-          <span className="name">{s.label}</span>
+          <span className="name">
+            <McText text={s.label} />
+          </span>
           {s.unchanged && <i className="tag warn">unchanged</i>}
         </div>
       ))}
@@ -330,28 +439,57 @@ function SubList({ title, items }: { title: string; items: SubItem[] }) {
 
 // --------------------------------------------------------------- inventory
 
+// A page is whole rows: as many columns as fit the width, and as many rows as fit the window
+// below the grid (at least 4). Re-measured when the window or the grid changes size.
+const ROW_GAP = 2
+function useFitGrid() {
+  const gridRef = useRef<HTMLDivElement>(null)
+  const [fit, setFit] = useState({ cols: 18, rows: 4 })
+  useLayoutEffect(() => {
+    const measure = () => {
+      const el = gridRef.current
+      if (!el) return
+      const cols = getComputedStyle(el).gridTemplateColumns.split(' ').filter(Boolean).length || 1
+      const rowH = (el.firstElementChild?.getBoundingClientRect().height ?? 40) + ROW_GAP
+      const top = el.getBoundingClientRect().top + window.scrollY
+      // leave room under the grid for the pager and the note
+      const rows = Math.max(4, Math.floor((window.innerHeight - top - 90) / rowH))
+      setFit((f) => (f.cols === cols && f.rows === rows ? f : { cols, rows }))
+    }
+    measure()
+    const ro = new ResizeObserver(measure)
+    if (gridRef.current) ro.observe(gridRef.current)
+    window.addEventListener('resize', measure)
+    return () => {
+      ro.disconnect()
+      window.removeEventListener('resize', measure)
+    }
+  })
+  return { gridRef, pageSize: fit.cols * fit.rows }
+}
+
 function Inventory({
   server,
   onItem,
   selected,
-  base,
-  onClear,
 }: {
   server: MockServer
   onItem: (k: string) => void
   selected: string | null
-  base: number
-  onClear: () => void
 }) {
   const [search, setSearch] = useState('')
   const [kind, setKind] = useState<Kind | 'all'>('all')
   const [sort, setSort] = useState<'label' | 'size'>('label')
   const [order, setOrder] = useState<'asc' | 'desc'>('asc')
   const [empty, setEmpty] = useState(false)
-  const [page, setPage] = useState(1)
+  // Index of the first slot shown, not a page number, so the view stays put when a resize changes the page size.
+  const [start, setStart] = useState(0)
+  const setPage = (p: number) => setStart((p - 1) * pageSize)
+  const { gridRef, pageSize } = useFitGrid()
 
-  const res = queryInventory(server, { search, kind, sort, order, include_empty: empty, page, page_size: PAGE_SIZE })
-  const pages = Math.max(1, Math.ceil(res.total / PAGE_SIZE))
+  const page = Math.floor(start / pageSize) + 1
+  const res = queryInventory(server, { search, kind, sort, order, include_empty: empty, page, page_size: pageSize })
+  const pages = Math.max(1, Math.ceil(res.total / pageSize))
   const cur = Math.min(page, pages)
   const t = server.summary.totals
   const sortBy = (s: 'label' | 'size') => {
@@ -422,7 +560,7 @@ function Inventory({
       {res.items.length === 0 ? (
         <p className="empty">No match{search ? ` for "${search}"` : ''}.</p>
       ) : (
-        <div className="slots">
+        <div className="slots" ref={gridRef}>
           {res.items.map((r) => (
             <Slot
               key={r.item_key}
@@ -451,19 +589,41 @@ function Inventory({
         </button>
       </div>
       <p className="note">
-        Hover a slot (long-press on a phone) for the exact amount; click it for its 7-day history. Fluids are in mB. Sorting by
+        Hover a slot (long-press on a phone) for the exact amount; click it to open its 7-day history. Fluids are in mB. Sorting by
         amount lists items first, then fluids, because a count and a volume can't be compared.
       </p>
-
-      <ItemHistory server={server} base={base} selected={selected} onClear={onClear} />
     </section>
   )
 }
 
 // ------------------------------------------------------------ item history
 
-function ItemHistory({ server, base, selected, onClear }: { server: MockServer; base: number; selected: string | null; onClear: () => void }) {
-  if (!selected) return <p id="item-history" className="hint">Click a slot, or an inventory drop above, to see that item's history (hourly, 7 days).</p>
+// A native <dialog>: Esc closes it, focus stays inside, and the page behind doesn't move.
+// Clicking the dark backdrop closes it too.
+function ItemModal({ server, base, selected, onClose }: { server: MockServer; base: number; selected: string | null; onClose: () => void }) {
+  const ref = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const d = ref.current
+    if (!d) return
+    if (selected && !d.open) d.showModal()
+    if (!selected && d.open) d.close()
+  }, [selected])
+  return (
+    <dialog
+      ref={ref}
+      className="modal"
+      aria-label="Item history"
+      onClose={onClose}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose()
+      }}
+    >
+      {selected && <ItemHistory server={server} base={base} selected={selected} onClose={onClose} />}
+    </dialog>
+  )
+}
+
+function ItemHistory({ server, base, selected, onClose }: { server: MockServer; base: number; selected: string; onClose: () => void }) {
   const item = itemHistory(server, selected, base)
   const row = server.inventoryRows.find((r) => r.item_key === selected)
   const endT = Date.parse(server.totalsHistory.points[server.totalsHistory.points.length - 1].t)
@@ -475,13 +635,13 @@ function ItemHistory({ server, base, selected, onClear }: { server: MockServer; 
   const pct = first > 0 ? ((last - first) / first) * 100 : null
 
   return (
-    <div id="item-history" className="itemhist">
+    <div className="itemhist">
       <div className="ih-head">
         <Slot itemKey={item.item_key} label={item.label} size={last} kind={item.kind} craftable={row?.craftable} name={row?.name} />
         <h3>
-          {item.label} <small>{item.kind === 'fluid' ? 'fluid, mB' : 'item'}</small>
+          <McText text={item.label} /> <small>{item.kind === 'fluid' ? 'fluid, mB' : 'item'}</small>
         </h3>
-        <button className="btn" onClick={onClear}>
+        <button className="btn" onClick={onClose} autoFocus>
           Close
         </button>
       </div>
@@ -506,7 +666,7 @@ function ItemHistory({ server, base, selected, onClear }: { server: MockServer; 
         )}
       </div>
       <LineChart
-        label={`${item.label} over 7 days`}
+        label={`${plain(item.label)} over 7 days`}
         color={CYAN}
         endT={endT}
         step
@@ -520,35 +680,3 @@ function ItemHistory({ server, base, selected, onClear }: { server: MockServer; 
   )
 }
 
-// ------------------------------------------------------------------ totals
-
-function Totals({ server }: { server: MockServer }) {
-  const pts = server.totalsHistory.points
-  const endT = Date.parse(pts[pts.length - 1].t)
-  const charts = [
-    { key: 'items_in_stock', title: 'Items in stock', color: CYAN },
-    { key: 'fluids_in_stock', title: 'Fluids in stock', color: '#60a5fa' },
-    { key: 'craftables', title: 'Craftable', color: '#7dd3fc' },
-  ] as const
-
-  return (
-    <section className="panel">
-      <h2 className="ptitle">Totals over time</h2>
-      <p className="note top">Hourly points for the last 7 days. These count entries (how many different items or fluids), not amounts.</p>
-      <div className="charts">
-        {charts.map((c) => (
-          <div className="chartcard" key={c.key}>
-            <h3>{c.title}</h3>
-            <LineChart
-              label={`${c.title} over 7 days`}
-              color={c.color}
-              endT={endT}
-              fmtValue={(n) => Math.round(n).toLocaleString('en-US')}
-              points={pts.map((p) => ({ t: Date.parse(p.t), v: p[c.key] }))}
-            />
-          </div>
-        ))}
-      </div>
-    </section>
-  )
-}

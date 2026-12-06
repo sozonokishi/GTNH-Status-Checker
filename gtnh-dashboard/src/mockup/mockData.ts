@@ -1,5 +1,6 @@
 // SAMPLE DATA ONLY. Nothing here talks to the network.
 // Each exported function mimics one endpoint, so a real fetch can replace it later.
+import { plain } from './mcText'
 import type {
   CompletedCraftsResponse,
   CraftDetailResponse,
@@ -262,7 +263,7 @@ export function queryInventory(s: MockServer, q: InventoryQuery): InventoryRespo
     (r) =>
       (q.kind === 'all' || r.kind === q.kind) &&
       (q.include_empty ? r.size > 0 || r.craftable : r.size > 0) &&
-      (!needle || r.label.toLowerCase().includes(needle) || r.name.toLowerCase().includes(needle)),
+      (!needle || plain(r.label).toLowerCase().includes(needle) || r.name.toLowerCase().includes(needle)),
   )
   const dir = q.order === 'asc' ? 1 : -1
   list = [...list].sort((a, b) => {
@@ -270,9 +271,9 @@ export function queryInventory(s: MockServer, q: InventoryQuery): InventoryRespo
       // /inventory mixes units (items = count, fluids = mB); group by kind so
       // sorting by amount never compares a count with millibuckets.
       if (a.kind !== b.kind) return a.kind === 'item' ? -1 : 1
-      return (a.size - b.size) * dir || a.label.localeCompare(b.label)
+      return (a.size - b.size) * dir || plain(a.label).localeCompare(plain(b.label))
     }
-    return a.label.localeCompare(b.label) * dir
+    return plain(a.label).localeCompare(plain(b.label)) * dir
   })
   return {
     status: 'Success',
