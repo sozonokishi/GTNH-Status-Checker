@@ -106,7 +106,8 @@ r = client.get("/inventory?page_size=200")
 j = r.get_json()
 check("GET /inventory default hides empty rows", j["total"] == 5 and all(i["size"] > 0 for i in j["items"]), j["total"])
 check("GET /inventory updated_at is ISO UTC", j["updated_at"] and j["updated_at"].endswith("+00:00"), j["updated_at"])
-check("item fields", set(j["items"][0]) == {"item_key", "name", "damage", "label", "size", "craftable"}, j["items"][0])
+check("item fields", set(j["items"][0]) == {"item_key", "name", "damage", "label", "size", "craftable", "kind"}, j["items"][0])
+check("rows sent without 'kind' (old script) are items", all(i["kind"] == "item" for i in j["items"]), j["items"][0])
 check("default sort label asc (case-insensitive)", [i["label"] for i in j["items"]] == ["Copper Ingot", "Dirt", "Iron Ingot", "Stone", "Tin Ingot"], [i["label"] for i in j["items"]])
 check("big size survives (bigint)", any(i["size"] == 9090779 for i in j["items"]))
 
@@ -430,6 +431,59 @@ check("oversized body -> JSON 413", r.status_code == 413 and r.is_json and r.get
 big_body = {"snapshot_id": sid, "seq": 5, "items": [{**good, "tag": "A" * 90000}] * 25}
 r = post("/inventory/chunk", big_body)
 check("valid-JSON oversized body -> 413", r.status_code == 413, r.status_code)
+
+# ---------------------------------------------------------------- fluids (added 2026-12-06)
+reset_db()
+def fluid(name, size, craftable=False, label=None, **extra):
+    return {"kind": "fluid", "name": name, "label": label or name, "size": size, "craftable": craftable, **extra}
+MIXED = [item("minecraft:water_bucket", 3, label="Water Bucket"),
+         item("gregtech:gt.metaitem.01", 0, craftable=True, label="Empty Item Craftable", damage=5),
+         fluid("water", 144000, label="Water"),
+         fluid("nitricacid", 0, craftable=True, label="Nitric Acid"),
+         fluid("molten.holmium", 2304, craftable=True, label="Molten Holmium", damage=7),
+         fluid("lava", 1000, label="Lava", tag="QUJD")]
+r = upload(MIXED)
+check("mixed item + fluid upload commits", r.status_code == 200 and r.get_json()["item_count"] == 6 and r.get_json()["in_stock_count"] == 4, r.get_json())
+inv = {i["label"]: i for i in client.get("/inventory?include_empty=1&page_size=200").get_json()["items"]}
+check("fluid row has kind=fluid and mB size", inv["Water"]["kind"] == "fluid" and inv["Water"]["size"] == 144000, inv.get("Water"))
+check("fluid key is fluid:name", inv["Water"]["item_key"] == "fluid:water", inv["Water"]["item_key"])
+check("fluid damage is stored as 0 even if sent", inv["Molten Holmium"]["damage"] == 0 and inv["Molten Holmium"]["item_key"] == "fluid:molten.holmium", inv["Molten Holmium"])
+check("fluid with tag gets a hashed key", inv["Lava"]["item_key"] == "fluid:lava:" + hashlib.sha1(b"QUJD").hexdigest()[:12], inv["Lava"]["item_key"])
+check("item next to fluids keeps kind=item", inv["Water Bucket"]["kind"] == "item" and inv["Water Bucket"]["item_key"] == "minecraft:water_bucket:0", inv["Water Bucket"])
+j = client.get("/craftables?page_size=200").get_json()
+check("/craftables includes craftable fluids, empty ones too", {i["label"] for i in j["items"]} == {"Empty Item Craftable", "Nitric Acid", "Molten Holmium"}, [i["label"] for i in j["items"]])
+j = client.get("/craftables?kind=fluid").get_json()
+check("/craftables?kind=fluid", j["total"] == 2 and all(i["kind"] == "fluid" for i in j["items"]), j)
+j = client.get("/inventory?kind=item").get_json()
+check("/inventory?kind=item hides fluids", j["total"] == 1 and j["items"][0]["label"] == "Water Bucket", j)
+j = client.get("/inventory?kind=fluid&search=a").get_json()
+check("kind filter combines with search", {i["label"] for i in j["items"]} == {"Water", "Lava"}, j)
+for q in ("kind=gas", "kind=", "kind=FLUID"):
+    r = client.get("/inventory?" + q)
+    check(f"GET /inventory?{q} -> 400", r.status_code == 400 and r.get_json()["status"] == "Error", r.status_code)
+sid = begin()
+for bad in ({**fluid("x", 1), "kind": "gas"}, {**fluid("x", 1), "kind": None}, {**fluid("x", 1), "kind": 1}):
+    r = post("/inventory/chunk", {"snapshot_id": sid, "seq": 0, "items": [bad]})
+    check(f"chunk with kind={bad['kind']!r} -> 400", r.status_code == 400, r.get_json())
+r = post("/inventory/chunk", {"snapshot_id": sid, "seq": 0, "items": [fluid("x", -1)]})
+check("negative fluid amount -> 400", r.status_code == 400, r.get_json())
+r = post("/inventory/chunk", {"snapshot_id": sid, "seq": 0, "items": [fluid("x", 1), item("y", 2)]})
+check("chunk reply carries server_ms", r.status_code == 200 and isinstance(r.get_json().get("server_ms"), int) and r.get_json()["server_ms"] >= 0, r.get_json())
+# same name as an item and a fluid never collide
+with appmod.app.app_context():
+    k1 = appmod.make_item_key("water", 0, None, "fluid"); k2 = appmod.make_item_key("fluid", 0, None, "item")
+check("item key and fluid key spaces don't overlap", k1 == "fluid:water" and k2 == "fluid:0" and k1 != k2, (k1, k2))
+
+# migration: an old table without 'kind' gets the column via the documented ALTER, and old rows read as items
+import sqlalchemy as sa
+eng = sa.create_engine("sqlite://")
+with eng.begin() as c:
+    c.execute(sa.text("CREATE TABLE inventory_items (id INTEGER PRIMARY KEY, name VARCHAR(255))"))
+    c.execute(sa.text("INSERT INTO inventory_items (name) VALUES ('old')"))
+    c.execute(sa.text("ALTER TABLE inventory_items ADD COLUMN kind VARCHAR(8) NOT NULL DEFAULT 'item'"))
+    c.execute(sa.text("INSERT INTO inventory_items (name) VALUES ('new without kind')"))
+    kinds = [row[0] for row in c.execute(sa.text("SELECT kind FROM inventory_items ORDER BY id"))]
+check("ALTER adds kind; existing and kind-less inserts read 'item' (sqlite stand-in for Postgres)", kinds == ["item", "item"], kinds)
 
 print("\nFAILURES:", failures if failures else "none")
 sys.exit(1 if failures else 0)

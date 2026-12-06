@@ -108,6 +108,9 @@ Current inventory only, no history. **(decided)** About 4100 rows, replaced ever
   - The fields are `name`, `label`, `amount` (= `size`, in mB), `isCraftable`, `hasTag` and `id`. Craftable fluids with nothing stored appear with `amount=0`.
   - All 4 tested probe-missing fluids were present and craftable.
   - 4798 craftable items + 386 craftable fluids = 5184, which exactly matches `getCraftables()`. Items plus fluids together cover every recipe.
+- **Decided (owner, 2026-12-06): fluids are in.**
+  - The script appends `getFluidsInNetwork()` entries (in stock or craftable) to the same snapshot, with `kind: "fluid"` and `size` = amount in mB.
+  - `/craftables` and `/inventory` return both. Details are in 5a.
 
 Other probe facts:
 - `getItemsInNetwork()` took 0.15 s this run; it took about 1.5 s on 2026-11-12.
@@ -122,10 +125,36 @@ Other probe facts:
 - Every JSON reply has `"status": "Success"` or `"status": "Error"` plus `"message"`. Malformed bodies get 400, never 500.
 - `begin`: discards every open (uncommitted) snapshot, then returns `{"status": "Success", "snapshot_id": n}`.
 - `chunk`: `{"snapshot_id", "seq", "items"}`. `seq` starts at 0. Re-sending the same `seq` replaces that chunk's rows (safe to retry). Rejected if the snapshot is unknown, committed, or discarded.
+  - Each item may carry `kind`: `"item"` (the default when missing, as old scripts send) or `"fluid"`. A fluid's `damage` is ignored and stored as 0.
+  - The reply includes `server_ms`, the time spent inside the handler, so the script can split server time from network time. Added 2026-12-06.
 - `commit`: `{"snapshot_id", "chunks", "items", "force"?}`. Checks that chunks `0..chunks-1` all arrived and that the row total equals `items`. Then, in one transaction, marks it current and deletes the previous snapshot's rows. Reply includes `item_count` and `in_stock_count`.
-- `item_key` = `name:damage` when there is no tag, else `name:damage:` + the first 12 hex characters of sha1(tag string).
-- `GET /inventory?search=&page=1&page_size=50&sort=label|size&order=asc|desc`. `page_size` is capped at 200. Search is case-insensitive over label and name. Reply: `{"status", "updated_at" (ISO UTC, null if no snapshot), "total", "page", "page_size", "items": [{"item_key", "name", "damage", "label", "size", "craftable"}]}`. Defaults to in-stock rows only; `include_empty=true` also returns craftable-but-empty rows.
+- `item_key` = `name:damage` when there is no tag, else `name:damage:` + the first 12 hex characters of sha1(tag string). Fluids use `fluid:name` (plus the same tag suffix). The two can't collide, because an item key's second part is always an integer.
+- `GET /inventory?search=&page=1&page_size=50&sort=label|size&order=asc|desc`. `page_size` is capped at 200. Search is case-insensitive over label and name. Reply: `{"status", "updated_at" (ISO UTC, null if no snapshot), "total", "page", "page_size", "items": [{"item_key", "name", "damage", "label", "size", "craftable", "kind"}]}`. Defaults to in-stock rows only; `include_empty=true` also returns craftable-but-empty rows. `kind=item|fluid` filters by type; it works on `/craftables` too. Fluid `size` is in mB.
 - New tables only, created by `db.create_all()`. The existing `crafts` tables are not touched, so no migration is needed in phase 1.
+- **Fluids migration (2026-12-06):** `create_all()` does not add columns to an existing table, so the live database needs one manual change.
+  - **Rollout order:**
+    1. In the Supabase SQL editor, run `SET lock_timeout = '5s'; ALTER TABLE inventory_items ADD COLUMN IF NOT EXISTS kind VARCHAR(8) NOT NULL DEFAULT 'item';`
+       - Retry if it times out: the ALTER briefly needs an exclusive lock, and on Postgres 11+ adding a column with a constant default is instant.
+       - Read it back: `SELECT column_name, column_default, is_nullable FROM information_schema.columns WHERE table_name='inventory_items' AND column_name='kind';`
+    2. Push, so Render deploys the new server.
+    3. Swap the in-game script.
+  - **Why this order:**
+    - The old server code works with the column added; its inserts get the default.
+    - New server code *without* the column gives 500s on all inventory endpoints until the ALTER runs. Craft endpoints are unaffected and no data is lost (checked on SQLite by the reviewer).
+    - A new script on an old server has its fluid chunks refused (400: missing damage), so uploads fail and the previous inventory stays. Craft posts are unaffected.
+  - **Rollback, in reverse order:**
+    1. Revert the script first. Otherwise every upload fails against the old server.
+    2. Revert the server, then wait for one upload from the old script. Until then, the current snapshot still holds fluid rows, which the old server shows as items (keys like `fluid:water`, sizes in mB).
+    3. Only once no new-code instance is running: `ALTER TABLE inventory_items DROP COLUMN kind;` This is optional; leaving the column is harmless.
+- **Fluid caveats (review, 2026-12-06):**
+  - **Real fluid data (owner, in-game, 2026-12-06):** largest amount 4503599627370495 mB (2^52 - 1, an "infinite" cell). There were 0 negative amounts, 0 floats and 0 with `hasTag`.
+  - `getFluidsInNetwork()` reports `hasTag` but never the tag, so tagged variants of one fluid share a `fluid:<name>` key. Nothing enforces unique keys, but a UI keyed on `item_key` would see duplicates.
+  - The script skips negative amounts and caps amounts at 2^53, so one odd entry (an int overflow, or an "infinite" cell written as 9.2e18) can't make the server refuse every upload.
+  - The script has a separate drop guard for fluids: a read whose stocked fluids fall below 50% of the last upload is treated as bad, once there were at least 20. The total in-stock guard alone would miss an empty fluid read, since fluids are only about 8% of entries. They also make the total guard slightly looser for partial item reads.
+  - **For the UI:** `/inventory` without `kind` mixes units (fluids in mB, items in counts), including in `sort=size`. Branch on `kind`.
+  - Craftable fluids appear in `getCraftables()` as damage -1 stacks, not as `fluid:<name>`. Phase 2 request-by-row will need a mapping.
+  - Key overlap: an item literally named `fluid` with damage N would equal a fluid named "N". This is impossible in practice, because item names carry `modid:`.
+  - `server_ms` is time inside the Flask view only. It excludes queueing, the proxy and auth, and may include reading the request body. Treat "avg minus server" as a rough network figure, not an exact one.
 - Timestamps stored as naive UTC.
 - **Craft-post rhythm (added after review, 2026-12-05):** the server links consecutive craft posts only if they are at most 70 s apart (that is how `stuck_count` grows). The script therefore sleeps `60 s minus the time the loop took`, so a 5-minute inventory upload never delays the next craft post.
   - **SUPERSEDED 2026-12-06:** this was not enough. Live, the upload took about 60 s by itself, so there was nothing left to subtract, and one craft post every 5 minutes landed past 70 s.

@@ -7,7 +7,7 @@ import hmac
 import hashlib
 from functools import wraps
 from datetime import datetime, UTC, timedelta
-from time import sleep
+from time import sleep, perf_counter
 
 CUTOFF_TIME = 14 #days
 
@@ -103,6 +103,9 @@ class InventoryItem(db.Model):
     label = db.Column(db.String(MAX_NAME_LEN), nullable=False)
     size = db.Column(db.BigInteger, nullable=False)  #amounts already exceed 141 million
     craftable = db.Column(db.Boolean, nullable=False, default=False)
+    #'item' or 'fluid' (fluid sizes are in mB). Added 2026-12-06; the live table got it with
+    #ALTER TABLE inventory_items ADD COLUMN IF NOT EXISTS kind VARCHAR(8) NOT NULL DEFAULT 'item'
+    kind = db.Column(db.String(8), nullable=False, default="item", server_default="item")
 
 
 with app.app_context():
@@ -184,11 +187,17 @@ def to_small_id(value):
     return number
 
 
-def make_item_key(name, damage, tag):
+ITEM_KINDS = ("item", "fluid")
+
+
+def make_item_key(name, damage, tag, kind="item"):
+    #items are "name:damage"; fluids are "fluid:name". An item key can never look like a fluid key,
+    #because its second part is always an integer.
+    base = f"fluid:{name}" if kind == "fluid" else f"{name}:{damage}"
     if not tag:
-        return f"{name}:{damage}"
+        return base
     #only the first 12 hex chars: enough to tell NBT variants apart, short enough to keep keys readable
-    return f"{name}:{damage}:" + hashlib.sha1(tag.encode("utf-8")).hexdigest()[:12]
+    return f"{base}:" + hashlib.sha1(tag.encode("utf-8")).hexdigest()[:12]
 
 
 def clean_item(raw, seq):
@@ -198,6 +207,11 @@ def clean_item(raw, seq):
 
     name, label, tag = raw.get("name"), raw.get("label"), raw.get("tag")
     damage, size, craftable = to_int(raw.get("damage")), to_int(raw.get("size")), raw.get("craftable")
+    kind = raw.get("kind", "item") #scripts from before fluids send no kind
+    if kind not in ITEM_KINDS:
+        return None, "item 'kind' must be 'item' or 'fluid'"
+    if kind == "fluid":
+        damage = 0 #fluids have no damage value; whatever was sent is ignored
 
     if not isinstance(name, str) or not name or len(name) > MAX_NAME_LEN or "\x00" in name:
         return None, "item 'name' must be a non-empty string up to 255 characters"
@@ -215,8 +229,8 @@ def clean_item(raw, seq):
     tag = tag or None #an empty string means "no tag" too
     return {
         "base_id": DEFAULT_BASE_ID, "seq": seq,
-        "item_key": make_item_key(name, damage, tag),
-        "name": name, "damage": damage, "tag": tag, "label": label, "size": size, "craftable": craftable,
+        "item_key": make_item_key(name, damage, tag, kind),
+        "name": name, "damage": damage, "tag": tag, "label": label, "size": size, "craftable": craftable, "kind": kind,
     }, None
 
 
@@ -458,6 +472,7 @@ def inventory_begin():
 @app.route("/inventory/chunk", methods=["POST"])
 @require_write_key
 def inventory_chunk():
+    started = perf_counter()
     body, err = read_json_object()
     if err:
         return err
@@ -491,7 +506,9 @@ def inventory_chunk():
         db.session.execute(insert(InventoryItem), rows)
     db.session.commit()
 
-    return jsonify({"status":"Success", "message":"Chunk stored.", "seq": seq, "items": len(rows)})
+    #server_ms = time spent inside this handler (parse, checks, database), so the script can tell it apart from network time
+    return jsonify({"status":"Success", "message":"Chunk stored.", "seq": seq, "items": len(rows),
+                    "server_ms": round((perf_counter() - started) * 1000)})
 
 
 @app.route("/inventory/commit", methods=["POST"])
@@ -598,6 +615,10 @@ def list_inventory(only_craftable, include_empty_arg_allowed):
     if "\x00" in (request.args.get("search") or ""):
         return error_reply("Parameter 'search' must not contain NUL characters.", 400) #Postgres refuses them
 
+    kind = request.args.get("kind")
+    if kind is not None and kind not in ITEM_KINDS:
+        return error_reply("Parameter 'kind' must be 'item' or 'fluid'.", 400)
+
     current = InventorySnapshot.query.filter_by(base_id=DEFAULT_BASE_ID, is_current=True).first()
     reply = {"status":"Success", "updated_at": None, "total": 0, "page": page, "page_size": page_size, "items": []}
     if current is None:
@@ -609,6 +630,8 @@ def list_inventory(only_craftable, include_empty_arg_allowed):
         filters.append(InventoryItem.craftable.is_(True))
     if not include_empty:
         filters.append(InventoryItem.size > 0)
+    if kind is not None:
+        filters.append(InventoryItem.kind == kind)
 
     search = (request.args.get("search") or "").strip()
     if search:
@@ -626,7 +649,8 @@ def list_inventory(only_craftable, include_empty_arg_allowed):
     #id as the last sort key keeps paging stable when labels or sizes repeat
     rows = query.order_by(direction, InventoryItem.id).offset((page - 1) * page_size).limit(page_size).all()
     reply["items"] = [
-        {"item_key": r.item_key, "name": r.name, "damage": r.damage, "label": r.label, "size": r.size, "craftable": r.craftable}
+        {"item_key": r.item_key, "name": r.name, "damage": r.damage, "label": r.label, "size": r.size, "craftable": r.craftable,
+         "kind": r.kind}
         for r in rows
     ]
     return jsonify(reply)
