@@ -6,6 +6,7 @@ import type { MockServer, Scenario } from './mockData'
 import Slot from './Slot'
 import type { CraftRow, Kind, SubItem } from './types'
 import { McText, plain } from './mcText'
+import Icon from './StatusIcon'
 
 const SCENARIOS: { id: Scenario; label: string }[] = [
   { id: 'busy', label: 'Busy' },
@@ -85,17 +86,31 @@ export default function Dashboard() {
         </div>
         <ul className="side-nav">
           {PAGES.map((p) => {
+            const running = server.crafts.data.length
+            const drops = server.drops.data.length
+            //wide screens: worded counts under the page name; phone tabs: one compact badge
+            const meta =
+              p.id === 'crafts' ? (
+                <>
+                  {running} running
+                  {stuckCount > 0 && <> · <b className="warn">{stuckCount} stuck</b></>}
+                </>
+              ) : p.id === 'inventory' && drops > 0 ? (
+                <b className="bad">{drops} {drops === 1 ? 'drop' : 'drops'}</b>
+              ) : null
             const badge =
-              p.id === 'crafts' ? (stuckCount > 0 ? { n: stuckCount, cls: 'warn', title: `${stuckCount} stuck` } : null)
-              : p.id === 'inventory' ? (server.drops.data.length > 0 ? { n: server.drops.data.length, cls: 'bad', title: `${server.drops.data.length} drops` } : null)
+              p.id === 'crafts' && stuckCount > 0 ? { n: stuckCount, cls: 'warn' }
+              : p.id === 'inventory' && drops > 0 ? { n: drops, cls: 'bad' }
               : null
             return (
               <li key={p.id}>
                 <a href={`#/${p.id}`} aria-current={page === p.id ? 'page' : undefined}>
-                  <span>{p.label}</span>
-                  {p.id === 'crafts' && <small className="count">{server.crafts.data.length}</small>}
+                  <span className="nav-label">
+                    {p.label}
+                    {meta && <small className="nav-meta">{meta}</small>}
+                  </span>
                   {badge && (
-                    <b className={'badge ' + badge.cls} title={badge.title}>
+                    <b className={'badge ' + badge.cls} aria-hidden>
                       {badge.n}
                     </b>
                   )}
@@ -104,14 +119,6 @@ export default function Dashboard() {
             )
           })}
         </ul>
-        <div className="side-foot">
-          <span className={craftsStale ? 'bad' : ''}>
-            Crafts {ago(craftsAge)} <em>(~60 s)</em>
-          </span>
-          <span>
-            Inventory {ago(invAge)} <em>(~5 min)</em>
-          </span>
-        </div>
       </nav>
 
       <main className={page === 'inventory' ? 'page wide' : 'page'}>
@@ -128,20 +135,16 @@ export default function Dashboard() {
 
         <header className="top">
           <h1>{pageInfo.label}</h1>
-          <div className="updated">
-            <span className={craftsStale ? 'bad' : ''}>
-              Crafts {ago(craftsAge)} <em>(~60 s)</em>
-            </span>
-            <span>
-              Inventory {ago(invAge)} <em>(~5 min)</em>
-            </span>
+          <div className="fresh" aria-label="Data freshness">
+            <FreshChip what="Crafts" ageMs={craftsAge} everyMs={60_000} staleMs={STALE_AFTER_MS} every="~60 s" />
+            <FreshChip what="Inventory" ageMs={invAge} everyMs={5 * 60_000} staleMs={15 * 60_000} every="~5 min" />
           </div>
         </header>
 
         {page === 'dashboard' && (
           <>
             <Highlights server={server} now={now} stale={craftsStale} onItem={openItem} />
-            <Favorites />
+            {/* Favorites panel hidden until the feature exists (design review, 2026-12-07) */}
           </>
         )}
 
@@ -165,6 +168,19 @@ export default function Dashboard() {
       <ItemModal server={server} base={base} selected={sel} onClose={() => setSelected(null)} />
     </div>
     </>
+  )
+}
+
+// "Is this live?" at a glance, top right of every page.
+// Green: within two report intervals. Amber: late. Red: stale (crafts: same threshold as the banner).
+function FreshChip({ what, ageMs, everyMs, staleMs, every }: { what: string; ageMs: number; everyMs: number; staleMs: number; every: string }) {
+  const state = ageMs > staleMs ? 'stale' : ageMs > 2 * everyMs ? 'late' : 'live'
+  const word = state === 'live' ? 'Live' : state === 'late' ? 'Late' : 'Stale'
+  return (
+    <span className={'chip ' + state} title={`Expected about every ${every.replace("~", "")}`}>
+      <i aria-hidden />
+      <b>{what}</b> {word} · {ago(ageMs)}
+    </span>
   )
 }
 
@@ -247,7 +263,7 @@ function Highlights({
       {stuck.length > 0 && (
         <div className={'panel hl stuck' + (stale ? ' dim' : '')}>
           <h2>
-            Stuck <span className="count">{stuck.length}</span>
+            <Icon name="warn" /> Stuck <span className="count">{stuck.length}</span>
           </h2>
           <p className="sub">No progress for {server.stuckThreshold}+ minutes{stale ? ' (as of the last report)' : ''}</p>
           <ul>
@@ -261,19 +277,19 @@ function Highlights({
       {done.length > 0 && (
         <div className="panel hl done">
           <h2>
-            Completed in the last hour <span className="count">{done.length}</span>
+            <Icon name="stop" /> Ended in the last hour <span className="count">{done.length}</span>
           </h2>
           <p className="sub">Finished or cancelled - the game can't tell which</p>
           <ul>
             {done.map((c) => (
               <li key={c.output_label + c.completed_at} className="hl-row">
-                <Slot itemKey={labelKey(c.output_label)} label={c.output_label} size={c.last_remaining_size} px={32} note="Remaining at last report" />
+                <Slot itemKey={labelKey(c.output_label)} label={c.output_label} size={c.last_remaining_size} px={32} note="Still to make when last seen" />
                 <div className="hl-text">
-                  <span className="name">
+                  <span className="name" title={plain(c.output_label)}>
                     <McText text={c.output_label} />
                   </span>
                   <span className="sub2">
-                    {compact(c.last_remaining_size)} left at last report, {ago(now - Date.parse(c.completed_at))}
+                    Ended {ago(now - Date.parse(c.completed_at))} · {compact(c.last_remaining_size)} still to make when last seen
                   </span>
                 </div>
               </li>
@@ -285,7 +301,7 @@ function Highlights({
       {drops.length > 0 && (
         <div className="panel hl drops">
           <h2>
-            Inventory drops <span className="count">{drops.length}</span>
+            <Icon name="down" /> Inventory drops <span className="count">{drops.length}</span>
           </h2>
           <p className="sub">Fell {Math.round(server.drops.ratio * 100)}% or more within about an hour. Click one for its history.</p>
           <ul>
@@ -296,7 +312,7 @@ function Highlights({
                   <button className="hl-row" onClick={() => onItem(d.item_key)}>
                     <Slot itemKey={d.item_key} label={d.label} size={d.after} kind={d.kind} craftable={row?.craftable} name={row?.name} px={32} />
                     <div className="hl-text">
-                      <span className="name">
+                      <span className="name" title={plain(d.label)}>
                         <McText text={d.label} />
                       </span>
                       <span className="sub2">
@@ -304,7 +320,10 @@ function Highlights({
                         <span title={exact(d.after, d.kind)}>{amount(d.after, d.kind)}</span>
                       </span>
                     </div>
-                    <span className="pct">{d.pct_change.toFixed(1)}%</span>
+                    <span className="pct" aria-label={`down ${Math.abs(d.pct_change).toFixed(1)} percent`}>
+                      <Icon name="down" />
+                      {Math.abs(d.pct_change).toFixed(1)}%
+                    </span>
                   </button>
                 </li>
               )
@@ -316,6 +335,28 @@ function Highlights({
   )
 }
 
+// One wording for a craft's state everywhere, with an icon and the same colour as the row's edge:
+//   Running               (progress since the last report)
+//   No progress · 3 min   (paused, not yet counted as stuck)
+//   Stuck · 31 min        (paused for the stuck threshold or longer)
+const STUCK_THRESHOLD = 5
+// The original page's scale: green at 0 min, yellow at 10, orange at 20, red at 30+.
+// Anything counted as stuck is shown at least yellow, so "stuck" never looks green.
+function statusColor(minutes: number, threshold: number) {
+  return stuckColor(minutes >= threshold ? Math.max(minutes, 10) : minutes)
+}
+function CraftStatus({ minutes, threshold }: { minutes: number; threshold: number }) {
+  const stuck = minutes >= threshold
+  const icon = minutes === 0 ? 'play' : stuck ? 'warn' : 'clock'
+  const text = minutes === 0 ? 'Running' : stuck ? `Stuck · ${minutes} min` : `No progress · ${minutes} min`
+  return (
+    <span className={'cstate' + (stuck ? ' stuck' : '')} style={{ color: statusColor(minutes, threshold) }}>
+      <Icon name={icon} />
+      {text}
+    </span>
+  )
+}
+
 function StuckItem({ craft: c }: { craft: CraftRow }) {
   const [open, setOpen] = useState(false)
   const detail = open ? craftDetail(c.craft_id) : null
@@ -324,12 +365,13 @@ function StuckItem({ craft: c }: { craft: CraftRow }) {
       <button className="hl-row" onClick={() => setOpen(!open)} aria-expanded={open}>
         <Slot itemKey={labelKey(c.output_label)} label={c.output_label} size={c.remaining_size} px={32} note="Remaining" />
         <div className="hl-text">
-          <span className="name">
-            {open ? '−' : '+'} <McText text={c.output_label} />
+          <span className="name" title={plain(c.output_label)}>
+            <McText text={c.output_label} />
           </span>
           <span className="sub2">{compact(c.remaining_size)} left</span>
         </div>
-        <span className="pct warn">stuck {c.stuck_count} min</span>
+        <CraftStatus minutes={c.stuck_count} threshold={STUCK_THRESHOLD} />
+        <span className={'chev' + (open ? ' open' : '')} aria-hidden />
       </button>
       {detail && (
         <div className="stuck-detail">
@@ -341,24 +383,6 @@ function StuckItem({ craft: c }: { craft: CraftRow }) {
         </div>
       )}
     </li>
-  )
-}
-
-// --------------------------------------------------------------- favorites
-
-function Favorites() {
-  return (
-    <section className="panel fav" aria-label="Favorites (coming later)">
-      <h2 className="ptitle">Favorites (coming later)</h2>
-      <div className="fav-body">
-        <div className="fav-slots" aria-hidden>
-          {[0, 1, 2, 3, 4, 5].map((i) => (
-            <span key={i} className="slot s48 empty-slot" />
-          ))}
-        </div>
-        <p>Placeholder. Pin the items and fluids you care about here and watch them at a glance. Not built yet.</p>
-      </div>
-    </section>
   )
 }
 
@@ -384,8 +408,7 @@ function Crafts({
         <div className="list">
           {rows.map((c) => {
             const open = expanded === c.craft_id
-            const color = stuckColor(c.stuck_count)
-            const isStuck = c.stuck_count >= server.stuckThreshold
+            const color = statusColor(c.stuck_count, server.stuckThreshold)
             const detail = open ? craftDetail(c.craft_id) : null
             return (
               <Fragment key={c.craft_id}>
@@ -396,14 +419,12 @@ function Crafts({
                   aria-expanded={open}
                   onClick={() => setExpanded(open ? null : c.craft_id)}
                 >
-                  <span className="pm">{open ? '−' : '+'}</span>
                   <Slot itemKey={labelKey(c.output_label)} label={c.output_label} size={c.remaining_size} px={32} note="Remaining" />
-                  <span className="name">
+                  <span className="name" title={plain(c.output_label)}>
                     <McText text={c.output_label} />
                   </span>
-                  <span className={'cstate' + (isStuck ? ' warn' : '')}>
-                    {c.stuck_count === 0 ? 'moving' : isStuck ? `stuck ${c.stuck_count} min` : `${c.stuck_count} min`}
-                  </span>
+                  <CraftStatus minutes={c.stuck_count} threshold={server.stuckThreshold} />
+                  <span className={'chev' + (open ? ' open' : '')} aria-hidden />
                 </button>
                 {detail && (
                   <div className="detail" style={{ boxShadow: `inset 3px 0 0 0 ${color}` }}>
@@ -427,7 +448,7 @@ function SubList({ title, items }: { title: string; items: SubItem[] }) {
       {items.map((s) => (
         <div className={'subrow' + (s.unchanged ? ' unch' : '')} key={s.label}>
           <Slot itemKey={labelKey(s.label)} label={s.label} size={s.size} px={32} note="In this craft" />
-          <span className="name">
+          <span className="name" title={plain(s.label)}>
             <McText text={s.label} />
           </span>
           {s.unchanged && <i className="tag warn">unchanged</i>}
@@ -598,22 +619,42 @@ function Inventory({
 
 // ------------------------------------------------------------ item history
 
+// What the user last used: mouse/touch or keyboard. Read when the modal opens.
+let lastInput: 'pointer' | 'keyboard' = 'pointer'
+document.addEventListener('pointerdown', () => (lastInput = 'pointer'), true)
+document.addEventListener('keydown', () => (lastInput = 'keyboard'), true)
+
 // A native <dialog>: Esc closes it, focus stays inside, and the page behind doesn't move.
 // Clicking the dark backdrop closes it too.
+// On close the browser puts focus back on the slot that opened it, and shows the focus ring
+// (Esc counts as a key press). That's right for keyboard users, so they keep their place,
+// but a mouse user just sees a ring stuck on the slot. So if it was opened by mouse,
+// drop the focus again.
 function ItemModal({ server, base, selected, onClose }: { server: MockServer; base: number; selected: string | null; onClose: () => void }) {
   const ref = useRef<HTMLDialogElement>(null)
+  const openedBy = useRef(lastInput)
   useEffect(() => {
     const d = ref.current
     if (!d) return
-    if (selected && !d.open) d.showModal()
+    if (selected && !d.open) {
+      openedBy.current = lastInput
+      d.showModal()
+    }
     if (!selected && d.open) d.close()
   }, [selected])
+  const handleClose = () => {
+    if (openedBy.current === 'pointer') {
+      const el = document.activeElement
+      if (el instanceof HTMLElement && el.classList.contains('slot')) el.blur()
+    }
+    onClose()
+  }
   return (
     <dialog
       ref={ref}
       className="modal"
       aria-label="Item history"
-      onClose={onClose}
+      onClose={handleClose}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose()
       }}
