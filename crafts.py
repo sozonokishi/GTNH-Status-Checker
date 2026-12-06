@@ -1,0 +1,201 @@
+from flask import Blueprint, request, jsonify
+from sqlalchemy import delete
+from datetime import datetime, UTC, timedelta
+
+from extensions import db
+from models import Crafts, PendingItems, ActiveItems
+from common import require_write_key, error_reply, to_int, boolean_mapper, MAX_INT32
+
+crafts_bp = Blueprint("crafts", __name__)
+
+CUTOFF_TIME = 14 #days
+
+
+#Checks the /update-crafts body before anything is written, so bad input gives a 400 instead of a 500.
+def check_cpu_list(data):
+    """Returns an error message, or None if the body is fine."""
+    if not isinstance(data, list):
+        return "Body must be a JSON list of CPU objects."
+
+    def good_item(entry):
+        return (isinstance(entry, dict) and isinstance(entry.get("label"), str) and len(entry["label"]) <= 255
+                and to_int(entry.get("size")) is not None and abs(to_int(entry["size"])) <= MAX_INT32)
+
+    for position, cpu in enumerate(data):
+        if not isinstance(cpu, dict):
+            return f"Entry {position} must be an object."
+        #only busy CPUs with a craft are read by the code below, so only those need the full check
+        if cpu.get("isBusy") != True or cpu.get("finalOutput") is None:
+            continue
+        if not good_item(cpu["finalOutput"]):
+            return f"Entry {position}: 'finalOutput' needs a string 'label' and an integer 'size'."
+        for key in ("pendingItems", "activeItems"):
+            items = cpu.get(key)
+            if items == {}:
+                #some Lua JSON libraries write an empty table as {}; the old code accepted it, so keep doing so
+                items = cpu[key] = []
+            if not isinstance(items, list) or not all(good_item(i) for i in items):
+                return f"Entry {position}: '{key}' must be a list of objects with a string 'label' and an integer 'size'."
+    return None
+
+#APIs
+@crafts_bp.route("/update-crafts", methods=["POST"])
+@require_write_key
+def update_crafts():
+    data = request.get_json(silent=True)
+    if data == {}:
+        data = [] #some Lua JSON libraries write an empty table as {}
+    problem = check_cpu_list(data)
+    if problem:
+        return error_reply(problem, 400)
+
+    cpus = [cpu for cpu in data if cpu.get("isBusy")==True]
+    time_baseline_on_call = datetime.now(UTC).replace(tzinfo=None)
+    one_minute_ago = time_baseline_on_call - timedelta(minutes=1, seconds=10) #buffer 10 seconds
+
+    row = Crafts.query.order_by(Crafts.id.desc()).first()
+    latest_batch_id = row.batch_id if row is not None else None
+
+    #applies when the table is empty (first run, or everything was purged) or the batch id is still null.
+    if latest_batch_id == None:
+        latest_batch_id = 0
+
+    batch_id = latest_batch_id + 1
+
+
+    #gather data from final outputs
+    for cpu in cpus:
+        #if there is even crafts to being with
+        if cpu.get("finalOutput") is not None:
+            #Check if it's a craft from the past, also calling the items to the added into the "Crafts" table
+            final_label = cpu.get("finalOutput")["label"]
+            remaining_size = cpu.get("finalOutput")["size"]
+            stuck_count = 0
+
+            #don't get confused with the craft_row, the one above creates a new row, this one below, queries the existing Crafts db
+            last_same_craft_row = Crafts.query\
+                .filter(Crafts.final_label == final_label)\
+                .filter(Crafts.created_time >= one_minute_ago)\
+                .order_by(Crafts.id.desc()).first()
+
+            #if this label exist within the last 1 minute, it would mean that it is most probably a continuation
+            if last_same_craft_row:
+                #check if pending items and active items are exactly the same
+                last_pending_info = last_same_craft_row.pending
+                last_active_info = last_same_craft_row.active
+
+                last_pending_tuple = tuple(sorted([p.pending_label, p.pending_size] for p in last_pending_info))
+                last_active_tuple = tuple(sorted([a.active_label, a.active_size] for a in last_active_info))
+
+                pending_tuple = tuple(sorted([p["label"], p["size"]] for p in cpu.get("pendingItems")))
+                active_tuple = tuple(sorted([a["label"], a["size"]] for a in cpu.get("activeItems")))
+
+                if last_pending_tuple == pending_tuple and active_tuple == last_active_tuple:
+                    stuck_count = last_same_craft_row.stuck_count + 1
+
+
+            #now we can determine the chain_count, let's add the row's value
+            craft_row = Crafts(final_label=final_label, remaining_size=remaining_size, stuck_count= stuck_count, batch_id = batch_id)
+
+            db.session.add(craft_row)
+
+            #for Pending table
+            for pending_item in cpu.get("pendingItems"):
+                pending_label = pending_item["label"]
+                pending_size = pending_item["size"]
+                pending_item_row = PendingItems(pending_label=pending_label, pending_size=pending_size, crafts=craft_row)
+
+                db.session.add(pending_item_row)
+
+            #for Active table
+            for active_item in cpu.get("activeItems"):
+                active_label = active_item["label"]
+                active_size = active_item["size"]
+                active_item_row = ActiveItems(active_label=active_label, active_size=active_size, crafts=craft_row)
+
+                db.session.add(active_item_row)
+
+
+    #Delete data past cutoff time
+    cutoff_datetime = datetime.now() - timedelta(days=CUTOFF_TIME)
+    delete_statement = delete(Crafts).where(Crafts.created_time < cutoff_datetime)
+    db.session.execute(delete_statement)
+
+    db.session.commit()
+
+    return jsonify({"status":"Success", "message":"Received data."})
+
+
+@crafts_bp.route("/get-crafts", methods=["GET"])
+def get_crafts():
+    #setting up possible filters
+    now_utc = datetime.now(UTC)
+    filter_statements = []
+
+    #filter created to time
+    created_to = request.args.get("to")
+    try:
+        created_to = datetime.fromisoformat(created_to)
+    except:
+        created_to = now_utc
+    filter_statements.append(Crafts.created_time <= created_to)
+
+    #filter created from time
+    created_from = request.args.get("from") 
+    try:
+        created_from = datetime.fromisoformat(created_from)
+    except:
+        created_from = created_to - timedelta(hours=1) #going to just have whatever created_to - 1 if there is no value
+    filter_statements.append(Crafts.created_time >= created_from)
+
+    #filter to only take latest batch
+    latest_arg = request.args.get("latest")
+    if latest_arg is not None:
+        try:
+            isLatest = boolean_mapper(latest_arg, True, False)
+        except ValueError:
+            return jsonify({"status":"Error", "message":"Parameter 'latest' must be one of ['true','1'] or ['false','0'] (case insensitive)."}), 400
+
+        if isLatest:
+            #get the latest batch id
+            row = Crafts.query.order_by(Crafts.id.desc()).first()
+            #empty table: nothing to filter on, and the query below will simply return no rows
+            if row is not None:
+                filter_statements.append(Crafts.batch_id == row.batch_id)
+                #also make sure the craft is within 1 minute of the call (with around 10 seconds buffer)
+                filter_statements.append(Crafts.created_time >= now_utc - timedelta(minutes=1, seconds=10))
+
+
+    #filter and query for all
+    crafts_query = Crafts.query.filter(*filter_statements).order_by(Crafts.created_time.desc()).all()
+
+    #creating the items to be returned.
+    data = []
+    for craft in crafts_query:
+        data.append(
+            {
+                "craft_id": craft.id,
+                "output_label": craft.final_label,
+                "remaining_size": craft.remaining_size,
+                "batch_id": craft.batch_id,
+                "stuck_count": craft.stuck_count
+            }
+        )
+
+
+    return jsonify({
+        "from": created_from.isoformat(),
+        "to": created_to.isoformat(),
+        "data": data
+    })
+
+
+@crafts_bp.route("/api/crafts/<int:crafts_id>", methods=["GET"])
+def get_crafts_detail(crafts_id):
+    craft = Crafts.query.get(crafts_id) #get the row based on the primary key value
+    data = {}
+
+    data["active"] = [{"label":active_item.active_label, "size": active_item.active_size} for active_item in craft.active]
+    data["pending"] = [{"label":pending_item.pending_label, "size": pending_item.pending_size} for pending_item in craft.pending]
+
+    return jsonify(data)

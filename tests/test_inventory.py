@@ -15,7 +15,14 @@ TMP_DIR = tempfile.mkdtemp(prefix="gtnh_test_")
 os.environ["DATABASE_URL"] = "sqlite:///" + os.path.join(TMP_DIR, "test.db").replace("\\", "/")
 os.environ["UPDATE_API_KEY"] = "dummy-test-key"
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import app as appmod  # noqa: E402
+import types  # noqa: E402
+import app as app_module  # noqa: E402
+import extensions, models, inventory  # noqa: E402
+# the app is split into modules now; this namespace keeps the old appmod.<name> spellings below working
+appmod = types.SimpleNamespace(
+    app=app_module.app, db=extensions.db,
+    Crafts=models.Crafts, InventoryItem=models.InventoryItem, InventorySnapshot=models.InventorySnapshot,
+    MAX_NAME_LEN=models.MAX_NAME_LEN, make_item_key=inventory.make_item_key)
 
 client = appmod.app.test_client()
 H = {"X-API-Key": "dummy-test-key"}
@@ -87,12 +94,12 @@ for path in ["/inventory/begin", "/inventory/chunk", "/inventory/commit"]:
     check(f"{path} wrong key -> 401", r.status_code == 401, r.status_code)
 check("401s created no snapshot", counts() == (0, 0), counts())
 
-real_key = appmod.UPDATE_API_KEY
-appmod.UPDATE_API_KEY = ""
+real_key = appmod.app.config["UPDATE_API_KEY"]
+appmod.app.config["UPDATE_API_KEY"] = ""
 for path in ["/inventory/begin", "/inventory/chunk", "/inventory/commit", "/update-crafts"]:
     r = post(path, {}, headers=H)
     check(f"{path} server key unset -> 503", r.status_code == 503, r.status_code)
-appmod.UPDATE_API_KEY = real_key
+appmod.app.config["UPDATE_API_KEY"] = real_key
 check("503s created no snapshot", counts() == (0, 0), counts())
 
 # ---------------------------------------------------------------- happy path
