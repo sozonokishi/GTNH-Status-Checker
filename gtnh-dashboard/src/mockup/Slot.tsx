@@ -29,11 +29,12 @@ export interface SlotProps {
   px?: 32 | 48
   selected?: boolean
   onClick?: () => void
+  noAmount?: boolean // the row already shows the amount as text: don't repeat it on the icon
 }
 
 // In-game style slot: bevelled square, icon, amount bottom-right, "Craft" for
 // craftable-but-empty, and a hover/focus/long-press tooltip like the game's.
-export default function Slot({ itemKey, label, size, kind = 'item', craftable, name, note, px = 48, selected, onClick }: SlotProps) {
+export default function Slot({ itemKey, label, size, kind = 'item', craftable, name, note, px = 48, selected, onClick, noAmount }: SlotProps) {
   const wrap = useRef<HTMLSpanElement>(null)
   const timer = useRef<number | undefined>(undefined)
   const hide = useRef<number | undefined>(undefined)
@@ -51,7 +52,7 @@ export default function Slot({ itemKey, label, size, kind = 'item', craftable, n
   const inner = (
     <>
       <ItemIcon itemKey={itemKey} label={label} />
-      {empty ? <b className="amt craft">Craft</b> : size > 0 || !craftable ? <b className="amt">{slotAmount(size)}</b> : null}
+      {noAmount ? null : empty ? <b className="amt craft">Craft</b> : size > 0 || !craftable ? <b className="amt">{slotAmount(size)}</b> : null}
     </>
   )
 

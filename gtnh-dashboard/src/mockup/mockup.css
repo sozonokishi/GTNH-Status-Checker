@@ -143,9 +143,18 @@ ul { list-style: none; }
 /* highlights */
 /* Stuck (the most urgent) spans the full width on top; Completed and Drops share the row below.
    A panel left alone on its row spans the full width too. */
-.highlights { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 14px; }
-.highlights .hl.stuck, .highlights .hl.stuck + .hl:last-child, .highlights .hl:only-child, .highlights .all-clear { grid-column: 1 / -1; }
-.highlights .panel { margin-top: 0; }
+/* Dashboard: two fixed groups, Crafts then Inventory, each a heading plus its cards stacked */
+.dash-groups { display: flex; flex-direction: column; gap: 26px; margin-top: 18px; }
+.dash-group { display: flex; flex-direction: column; gap: 14px; }
+.dash-group .panel { margin-top: 0; }
+.group-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding-bottom: 6px; border-bottom: 1px solid var(--hair); }
+.group-head h2 { font-family: var(--font-pixel); font-size: 13px; font-weight: 700; letter-spacing: 2px; text-transform: uppercase; color: var(--muted); }
+.group-head .tag.stale { margin-left: 0; }
+.group-link { margin-left: auto; font-size: 12px; color: var(--muted); text-decoration: none; }
+.group-link:hover, .group-link:focus-visible { color: var(--accent); }
+.group-empty { display: flex; align-items: center; gap: 8px; color: var(--muted); padding: 2px 2px; }
+.group-empty .tick { font-size: 16px; color: var(--good); }
+.group-empty.stale .tick { color: var(--muted); }
 .hl { border-left: 3px solid var(--line); }
 .hl.stuck { border-left-color: var(--warn); }
 .hl.done { border-left-color: var(--muted); } /* neutral: ended may mean cancelled, so no success green */
@@ -157,6 +166,9 @@ ul { list-style: none; }
 .count { display: inline-block; min-width: 1.7em; text-align: center; background: var(--raised); color: var(--text); padding: 0 5px; margin-left: 6px; box-shadow: var(--bevel); }
 .sub { color: var(--muted); font-size: 12px; margin: 2px 0 8px; }
 .sub2 { color: var(--muted); font-size: 12px; }
+/* craft amount line: one line, cut with "..." if the blocker name is long (full list in the title) */
+.amount-line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.amount-line .blocker { color: var(--warn); font-weight: 600; }
 .hl li { border-top: 1px solid var(--hair); }
 /* "Top 5 + Show all" mode: the button under a card with more than 5 rows */
 .show-all { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; padding: 7px 0 2px; border: 0; border-top: 1px solid var(--hair); background: transparent; color: var(--muted); font-size: 12px; cursor: pointer; }
@@ -184,10 +196,6 @@ button.hl-row:hover { background: rgba(255, 255, 255, 0.04); }
 .hl-text .name { overflow-wrap: anywhere; font-weight: 600; }
 .pct { font-family: var(--font-pixel); font-weight: 700; white-space: nowrap; color: var(--bad); }
 .pct.warn { color: var(--warn); }
-.all-clear { display: flex; gap: 16px; align-items: center; border-left: 3px solid var(--good); }
-.all-clear h2 { font-family: var(--font-pixel); font-size: 16px; text-transform: uppercase; letter-spacing: 2px; color: var(--good); }
-.all-clear p { color: var(--muted); }
-.tick { font-size: 28px; color: var(--good); }
 .hl-row.boxed { padding: 7px 10px; }
 .hl li.open > .hl-row { background: var(--raised); }
 .hl li.open > .detail { border-bottom: 0; }
@@ -220,8 +228,12 @@ button:hover > .chev { border-color: var(--text); }
 .pct { display: inline-flex; align-items: center; gap: 3px; }
 .detail { padding: 4px 10px 10px 44px; border-bottom: 1px solid var(--hair); background: var(--sunken); }
 .sublist h4 { font-family: var(--font-pixel); font-size: 11px; font-weight: 400; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); margin: 10px 0 4px; }
-.subrow { display: flex; align-items: center; gap: 10px; padding: 2px 0; flex-wrap: wrap; }
-.subrow.unch .name { color: var(--warn); }
+/* same layout as a craft row; the right padding lines the status up with the craft's status
+   (which has the chevron after it) */
+.subrow { display: flex; align-items: center; gap: 10px; padding: 4px 27px 4px 0; }
+.subrow .name { font-weight: 400; }
+.list .detail .subrow { padding-right: 24px; } /* Crafts page rows put the chevron in a grid column */
+.cstate.note-warn { color: var(--warn); font-weight: 700; }
 .tag { font-style: normal; font-size: 11px; padding: 0 6px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
 .tag.warn { border-color: var(--warn); color: var(--warn); }
 /* "Last known" next to a heading: same red as the Stale chip; plain UI font, not the pixel heading font */
@@ -295,7 +307,6 @@ button.slot:hover { box-shadow: inset 0 0 0 1px var(--accent); }
 
 @media (max-width: 640px) {
   .page { padding: 0 10px 40px; }
-  .highlights { grid-template-columns: 1fr; }
   .top h1 { font-size: 15px; }
   /* phones: keep tooltips narrower than the screen (Tip.tsx picks the side that fits) */
   .tip-box { max-width: calc(100vw - 40px); }

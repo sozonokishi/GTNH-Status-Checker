@@ -5,6 +5,7 @@ import { buildServer, craftDetail, itemHistory, queryInventory } from './mockDat
 import type { MockServer, Scenario } from './mockData'
 import Slot from './Slot'
 import type { CraftRow, Kind, SubItem } from './types'
+import type { ReactNode } from 'react'
 import { McText, plain } from './mcText'
 import Icon from './StatusIcon'
 import { InfoTip, Tip } from './Tip'
@@ -17,6 +18,7 @@ const SCENARIOS: { id: Scenario; label: string }[] = [
   { id: 'stale', label: 'Feed stopped' },
 ]
 const STALE_AFTER_MS = 3 * 60_000
+const INV_STALE_AFTER_MS = 15 * 60_000
 const CYAN = '#22d3ee'
 
 function useNow(everyMs = 5000) {
@@ -73,13 +75,15 @@ export default function Dashboard() {
   const craftsAge = now - Date.parse(server.crafts.updated_at ?? '')
   const invAge = now - Date.parse(server.summary.inventory_updated_at ?? '')
   const craftsStale = craftsAge > STALE_AFTER_MS
+  const invStale = invAge > INV_STALE_AFTER_MS
 
   const stuckCount = server.crafts.data.filter((c) => c.stuck_count >= server.stuckThreshold).length
   const pageInfo = PAGES.find((p) => p.id === page)!
 
   return (
     <>
-      <FeedBanner show={craftsStale} feedKey={server.crafts.updated_at} age={ago(craftsAge)} />
+      {/* craft feed only: not on the Inventory page, which isn't built from it */}
+      <FeedBanner show={craftsStale && page !== 'inventory'} feedKey={server.crafts.updated_at} age={ago(craftsAge)} />
     <div className="app">
       <nav className="side" aria-label="Pages">
         <div className="side-brand">
@@ -137,15 +141,23 @@ export default function Dashboard() {
 
         <header className="top">
           <h1>{pageInfo.label}</h1>
-          <div className="fresh" aria-label="Data freshness">
-            <FreshChip what="Crafts" ageMs={craftsAge} everyMs={60_000} staleMs={STALE_AFTER_MS} every="60 s" stale="3 min" />
-            <FreshChip what="Inventory" ageMs={invAge} everyMs={5 * 60_000} staleMs={15 * 60_000} every="5 min" stale="15 min" />
-          </div>
+          {/* Each page shows only the feed it is built from. The Dashboard shows none: its cards say
+              "Last known: …" themselves when their feed has stopped. */}
+          {page !== 'dashboard' && (
+            <div className="fresh" aria-label="Data freshness">
+              {page === 'crafts' && (
+                <FreshChip what="Crafts" ageMs={craftsAge} everyMs={60_000} staleMs={STALE_AFTER_MS} every="60 s" stale="3 min" />
+              )}
+              {page === 'inventory' && (
+                <FreshChip what="Inventory" ageMs={invAge} everyMs={5 * 60_000} staleMs={INV_STALE_AFTER_MS} every="5 min" stale="15 min" />
+              )}
+            </div>
+          )}
         </header>
 
         {page === 'dashboard' && (
           <>
-            <Highlights server={server} now={now} stale={craftsStale} onItem={openItem} />
+            <Highlights server={server} now={now} craftsStale={craftsStale} invStale={invStale} onItem={openItem} />
             {/* Favorites panel hidden until the feature exists (design review, 2026-12-07) */}
           </>
         )}
@@ -175,17 +187,26 @@ export default function Dashboard() {
 
 // "Is this live?" at a glance, top right of every page.
 // Green: within two report intervals. Amber: late. Red: stale (crafts: same threshold as the banner).
+// "04:26" today, "Sat 5 Dec, 22:48" for an earlier day.
+function clockAt(t: number): string {
+  const d = new Date(t)
+  const time = d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
+  return d.toDateString() === new Date().toDateString()
+    ? time
+    : `${d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })}, ${time}`
+}
+
+// "14 min ago" / "3 h ago"; past a day, the day and time instead ("Sat 5 Dec, 22:48").
+function since(ms: number): string {
+  return ms < 24 * 3600_000 ? ago(ms) : clockAt(Date.now() - ms)
+}
+
 // Hover or keyboard focus shows a small tooltip: when the last update came, what the state
 // means, and how often updates are expected.
 function FreshChip({ what, ageMs, everyMs, staleMs, every, stale }: { what: string; ageMs: number; everyMs: number; staleMs: number; every: string; stale: string }) {
   const state = ageMs > staleMs ? 'stale' : ageMs > 2 * everyMs ? 'late' : 'live'
   const word = state === 'live' ? 'Live' : state === 'late' ? 'Late' : 'Stale'
-  const last = new Date(Date.now() - ageMs)
-  const time = last.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
-  //older than today: say which day too, e.g. "Mon 7 Dec, 04:26"
-  const at = last.toDateString() === new Date().toDateString()
-    ? time
-    : `${last.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })}, ${time}`
+  const at = clockAt(Date.now() - ageMs)
   const meaning =
     state === 'live' ? 'Updating normally.'
     : state === 'late' ? 'The last update is later than usual.'
@@ -247,6 +268,25 @@ function FeedBanner({ show, feedKey, age }: { show: boolean; feedKey: string | n
 
 // ------------------------------------------------------------- highlights
 
+// Shown next to a card heading while the feed that card is built from has stopped:
+// "Last known: 19 min ago", with a tooltip giving the exact time.
+function LastKnown({ at, now, feed, children }: { at: number; now: number; feed: 'craft' | 'inventory'; children?: ReactNode }) {
+  return (
+    <Tip
+      className="tag stale"
+      tip={
+        <>
+          <b>Last report {clockAt(at)}</b>
+          <span>The {feed} feed stopped reporting. This list is from then and may not be current.</span>
+          {children && <span className="muted">{children}</span>}
+        </>
+      }
+    >
+      Last known: {since(now - at)}
+    </Tip>
+  )
+}
+
 // Long lists: the top 5 by default; "Show all" opens every row in a scroll area about 10 rows tall.
 const TOP_N = 5
 
@@ -264,58 +304,58 @@ function ShowAll({ total, open, onToggle }: { total: number; open: boolean; onTo
 function Highlights({
   server,
   now,
-  stale,
+  craftsStale,
+  invStale,
   onItem,
 }: {
   server: MockServer
   now: number
-  stale: boolean
+  craftsStale: boolean
+  invStale: boolean
   onItem: (key: string) => void
 }) {
   //worst / newest first, so the top 5 are the ones that matter most
   const stuck = server.crafts.data.filter((c) => c.stuck_count >= server.stuckThreshold).sort((a, b) => b.stuck_count - a.stuck_count)
   const done = [...server.completed.data].sort((a, b) => Date.parse(b.completed_at) - Date.parse(a.completed_at))
   const drops = [...server.drops.data].sort((a, b) => a.pct_change - b.pct_change)
+  const craftsAt = Date.parse(server.crafts.updated_at ?? '')
+  const invAt = Date.parse(server.summary.inventory_updated_at ?? '')
   //which cards are showing all rows
   const [all, setAll] = useState<Record<string, boolean>>({})
   const toggle = (k: string) => setAll((x) => ({ ...x, [k]: !x[k] }))
   const shown = <T,>(k: string, list: T[]) => (all[k] ? list : list.slice(0, TOP_N))
   const listCls = (k: string) => (all[k] ? 'expanded' : undefined)
   const more = (k: string, total: number) => <ShowAll total={total} open={!!all[k]} onToggle={() => toggle(k)} />
-  const clear = stuck.length + done.length + drops.length === 0
-
-  if (clear) {
-    return (
-      <section className="highlights" aria-label="Highlights">
-        <div className="panel all-clear">
-          <span className="tick" aria-hidden>
-            &#10003;
-          </span>
-          <div>
-            <h2>All clear</h2>
-            <p>
-              Nothing stuck, nothing finished in the last hour, no big inventory drops.
-              {server.crafts.data.length === 0 && ' Nothing is crafting right now.'}
-            </p>
-          </div>
-        </div>
-      </section>
-    )
-  }
-
+  // Two fixed groups, one per feed: Crafts (Stuck, Ended) and Inventory (Drops). Each group's heading
+  // carries that feed's "Last known" tag and a link to its page; cards below show the top 5.
   return (
-    <section className="highlights" aria-label="Highlights">
+    <div className="dash-groups">
+      <section className="dash-group" aria-labelledby="grp-crafts">
+        <header className="group-head">
+          <h2 id="grp-crafts">Crafts</h2>
+          {/* only while the craft feed is silent: these cards are from the last report, not now */}
+          {craftsStale && (
+            <LastKnown at={craftsAt} now={now} feed="craft">
+              Stuck times are as of that report, so the real wait is longer.
+            </LastKnown>
+          )}
+          <a className="group-link" href="#/crafts">
+            Open Crafts <span aria-hidden>&rarr;</span>
+          </a>
+        </header>
+        {stuck.length + done.length === 0 && (
+          //grey tick, not green, when the feed has stopped: "all clear" is only as of the last report
+          <p className={'group-empty' + (craftsStale ? ' stale' : '')}>
+            <span className="tick" aria-hidden>&#10003;</span>
+            Nothing stuck and nothing ended in the last hour.
+            {server.crafts.data.length === 0 && ' Nothing is crafting right now.'}
+          </p>
+        )}
       {stuck.length > 0 && (
         <div className="panel hl stuck">
           <h2>
             <Icon name="warn" /> Stuck <span className="count">{stuck.length}</span>
             <InfoTip>No progress for {server.stuckThreshold}+ minutes. Click a craft to see what it's waiting on.</InfoTip>
-            {/* only while the craft feed is silent: this list is from the last report, not now */}
-            {stale && (
-              <span className="tag stale" title="The craft feed stopped reporting. This list is from the last report and may not be current.">
-                Last known
-              </span>
-            )}
           </h2>
           <ul className={listCls('stuck')}>
             {shown('stuck', stuck).map((c) => (
@@ -335,7 +375,7 @@ function Highlights({
           <ul className={listCls('done')}>
             {shown('done', done).map((c) => (
               <li key={c.output_label + c.completed_at} className="hl-row">
-                <Slot itemKey={labelKey(c.output_label)} label={c.output_label} size={c.last_remaining_size} px={32} note="Still to make when last seen" />
+                <Slot itemKey={labelKey(c.output_label)} label={c.output_label} size={c.last_remaining_size} px={32} note="Still to make when last seen" noAmount />
                 <div className="hl-text">
                   <span className="name" title={plain(c.output_label)}>
                     <McText text={c.output_label} />
@@ -351,6 +391,22 @@ function Highlights({
         </div>
       )}
 
+      </section>
+
+      <section className="dash-group" aria-labelledby="grp-inventory">
+        <header className="group-head">
+          <h2 id="grp-inventory">Inventory</h2>
+          {invStale && <LastKnown at={invAt} now={now} feed="inventory" />}
+          <a className="group-link" href="#/inventory">
+            Open Inventory <span aria-hidden>&rarr;</span>
+          </a>
+        </header>
+        {drops.length === 0 && (
+          <p className={'group-empty' + (invStale ? ' stale' : '')}>
+            <span className="tick" aria-hidden>&#10003;</span>
+            No big inventory drops in the last hour.
+          </p>
+        )}
       {drops.length > 0 && (
         <div className="panel hl drops">
           <h2>
@@ -363,7 +419,7 @@ function Highlights({
               return (
                 <li key={d.item_key}>
                   <button className="hl-row" onClick={() => onItem(d.item_key)}>
-                    <Slot itemKey={d.item_key} label={d.label} size={d.after} kind={d.kind} craftable={row?.craftable} name={row?.name} px={32} />
+                    <Slot itemKey={d.item_key} label={d.label} size={d.after} kind={d.kind} craftable={row?.craftable} name={row?.name} px={32} noAmount />
                     <div className="hl-text">
                       <span className="name" title={plain(d.label)}>
                         <McText text={d.label} />
@@ -385,7 +441,32 @@ function Highlights({
           {more('drops', drops.length)}
         </div>
       )}
-    </section>
+      </section>
+    </div>
+  )
+}
+
+// A craft's amount line. For a stuck craft it also names the likely blocker, so you can see the
+// cause without expanding it: "48 left · waiting on Eternal Magnetic Chassis +1".
+// The blocker is a sub-item whose amount did not move while the craft was stuck ("unchanged"),
+// pending items first. Nothing is shown when no sub-item stands out.
+function CraftAmount({ craft: c, stuck }: { craft: CraftRow; stuck: boolean }) {
+  const d = stuck ? craftDetail(c.craft_id) : null
+  const blockers = d ? [...d.pending, ...d.active].filter((x) => x.unchanged) : []
+  const first = blockers[0]
+  return (
+    <span className="sub2 amount-line">
+      {compact(c.remaining_size)} left
+      {first && (
+        <span title={'Waiting on ' + blockers.map((x) => plain(x.label)).join(', ')}>
+          {' · waiting on '}
+          <b className="blocker">
+            <McText text={first.label} />
+          </b>
+          {blockers.length > 1 && ` +${blockers.length - 1}`}
+        </span>
+      )}
+    </span>
   )
 }
 
@@ -420,20 +501,20 @@ function StuckItem({ craft: c }: { craft: CraftRow }) {
   return (
     <li className={open ? 'open' : undefined}>
       <button className="hl-row boxed" onClick={() => setOpen(!open)} aria-expanded={open}>
-        <Slot itemKey={labelKey(c.output_label)} label={c.output_label} size={c.remaining_size} px={32} note="Remaining" />
+        <Slot itemKey={labelKey(c.output_label)} label={c.output_label} size={c.remaining_size} px={32} note="Remaining" noAmount />
         <div className="hl-text">
           <span className="name" title={plain(c.output_label)}>
             <McText text={c.output_label} />
           </span>
-          <span className="sub2">{compact(c.remaining_size)} left</span>
+          <CraftAmount craft={c} stuck={c.stuck_count >= STUCK_THRESHOLD} />
         </div>
         <CraftStatus minutes={c.stuck_count} threshold={STUCK_THRESHOLD} />
         <span className={'chev' + (open ? ' open' : '')} aria-hidden />
       </button>
       {detail && (
         <div className="detail">
-          {detail.pending.length > 0 && <SubList title="Pending items" items={detail.pending} />}
-          {detail.active.length > 0 && <SubList title="Active items" items={detail.active} />}
+          {detail.pending.length > 0 && <SubList title="Pending items" word="pending" items={detail.pending} />}
+          {detail.active.length > 0 && <SubList title="Active items" word="active" items={detail.active} />}
         </div>
       )}
     </li>
@@ -473,17 +554,20 @@ function Crafts({
                   aria-expanded={open}
                   onClick={() => setExpanded(open ? null : c.craft_id)}
                 >
-                  <Slot itemKey={labelKey(c.output_label)} label={c.output_label} size={c.remaining_size} px={32} note="Remaining" />
-                  <span className="name" title={plain(c.output_label)}>
-                    <McText text={c.output_label} />
+                  <Slot itemKey={labelKey(c.output_label)} label={c.output_label} size={c.remaining_size} px={32} note="Remaining" noAmount />
+                  <span className="hl-text">
+                    <span className="name" title={plain(c.output_label)}>
+                      <McText text={c.output_label} />
+                    </span>
+                    <CraftAmount craft={c} stuck={c.stuck_count >= server.stuckThreshold} />
                   </span>
                   <CraftStatus minutes={c.stuck_count} threshold={server.stuckThreshold} />
                   <span className={'chev' + (open ? ' open' : '')} aria-hidden />
                 </button>
                 {detail && (
                   <div className="detail" style={{ boxShadow: `inset 3px 0 0 0 ${color}` }}>
-                    {detail.pending.length > 0 && <SubList title="Pending items" items={detail.pending} />}
-                    {detail.active.length > 0 && <SubList title="Active items" items={detail.active} />}
+                    {detail.pending.length > 0 && <SubList title="Pending items" word="pending" items={detail.pending} />}
+                    {detail.active.length > 0 && <SubList title="Active items" word="active" items={detail.active} />}
                   </div>
                 )}
               </Fragment>
@@ -495,19 +579,32 @@ function Crafts({
   )
 }
 
-function SubList({ title, items }: { title: string; items: SubItem[] }) {
+// Sub-items use the same row layout as the craft they belong to:
+//   [icon]  Name                         [status, when there is something of note]
+//           amount line (muted)
+// Anything of note goes on the right with an icon and colour, like a craft's "Stuck · 31 min";
+// the name itself stays plain.
+function SubList({ title, word, items }: { title: string; word: string; items: SubItem[] }) {
   return (
     <div className="sublist">
       <h4>{title}</h4>
       {items.map((s) => (
-        <div className={'subrow' + (s.unchanged ? ' unch' : '')} key={s.label}>
-          <Slot itemKey={labelKey(s.label)} label={s.label} size={s.size} px={32} note="In this craft" />
-          <span className="name" title={plain(s.label)}>
-            <McText text={s.label} />
-          </span>
+        <div className="subrow" key={s.label}>
+          <Slot itemKey={labelKey(s.label)} label={s.label} size={s.size} px={32} note={`${word[0].toUpperCase() + word.slice(1)} in this craft`} noAmount />
+          <div className="hl-text">
+            <span className="name" title={plain(s.label)}>
+              <McText text={s.label} />
+            </span>
+            <span className="sub2">
+              {compact(s.size)} {word}
+            </span>
+          </div>
           {s.unchanged && (
-            <Tip tip="The amount did not move during the stuck period. Likely the culprit.">
-              <i className="tag warn">unchanged</i>
+            <Tip align="end" tip="The amount did not move during the stuck period. Likely the culprit.">
+              <span className="cstate note-warn">
+                <Icon name="warn" />
+                Unchanged
+              </span>
             </Tip>
           )}
         </div>
@@ -738,7 +835,7 @@ function ItemHistory({ server, base, selected, onClose }: { server: MockServer; 
   return (
     <div className="itemhist">
       <div className="ih-head">
-        <Slot itemKey={item.item_key} label={item.label} size={last} kind={item.kind} craftable={row?.craftable} name={row?.name} />
+        <Slot itemKey={item.item_key} label={item.label} size={last} kind={item.kind} craftable={row?.craftable} name={row?.name} noAmount />
         <h3>
           <McText text={item.label} /> <small>{item.kind === 'fluid' ? 'fluid, mB' : 'item'}</small>
         </h3>

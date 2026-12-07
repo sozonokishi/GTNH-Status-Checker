@@ -261,7 +261,8 @@ export function buildServer(scenario: Scenario, now: number): MockServer {
       ]
     : []
   const craftsAt = scenario === 'stale' ? now - 14 * MIN : now - 38_000
-  const invAt = now - 3.2 * MIN
+  //both feeds come from the same in-game script, so "Feed stopped" stops both
+  const invAt = scenario === 'stale' ? now - 17 * MIN : now - 3.2 * MIN
   const threshold = 5
   const stuck = crafts.filter((c) => c.stuck_count >= threshold).length
   const totals = {
