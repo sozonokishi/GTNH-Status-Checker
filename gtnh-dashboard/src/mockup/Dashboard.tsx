@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import LineChart from './Chart'
-import { ago, amount, compact, exact, stuckColor } from './format'
+import { ago, amount, compact, dayHour, exact, stuckColor } from './format'
 import { buildServer, craftDetail, itemHistory, queryInventory } from './mockData'
 import type { ChangeHours, MockServer, Scenario } from './mockData'
 import Slot from './Slot'
@@ -969,7 +969,18 @@ function ItemHistory({ server, base, selected, onClose }: { server: MockServer; 
   const item = itemHistory(server, selected, base)
   const row = server.inventoryRows.find((r) => r.item_key === selected)
   const endT = Date.parse(server.totalsHistory.points[server.totalsHistory.points.length - 1].t)
-  const pts = item.points.map((p) => ({ t: Date.parse(p.t), v: p.size }))
+  const all = item.points.map((p) => ({ t: Date.parse(p.t), v: p.size }))
+  // The chart and the numbers above it cover the picked range. The axis is always the full range,
+  // even when the item's history is shorter (the line then starts part-way across).
+  const [range, setRange] = useState<24 | 168>(168)
+  const startT = endT - range * 3600_000
+  const carry = all.filter((p) => p.t <= startT).pop() // value already in place when the range starts
+  const inRange = all.filter((p) => p.t > startT)
+  const pts = carry ? [{ t: startT, v: carry.v }, ...inRange] : inRange.length ? inRange : [all[all.length - 1]]
+  // History covers the whole range if it starts within an hour of the left edge (hourly points: a full
+  // 7 days is 168 points, which span 167 hours). Otherwise the change is labelled "Since <first point>".
+  const full = all[0].t <= startT + 3600_000
+  const span = range === 24 ? '24h' : '7-day'
   const first = pts[0].v
   const last = pts[pts.length - 1].v
   const min = Math.min(...pts.map((p) => p.v))
@@ -992,14 +1003,14 @@ function ItemHistory({ server, base, selected, onClose }: { server: MockServer; 
           Now <b title={exact(last, item.kind)}>{amount(last, item.kind)}</b>
         </span>
         <span>
-          7-day low <b title={exact(min, item.kind)}>{amount(min, item.kind)}</b>
+          {span} low <b title={exact(min, item.kind)}>{amount(min, item.kind)}</b>
         </span>
         <span>
-          7-day high <b title={exact(max, item.kind)}>{amount(max, item.kind)}</b>
+          {span} high <b title={exact(max, item.kind)}>{amount(max, item.kind)}</b>
         </span>
         {pct !== null && (
           <span>
-            Over 7 days{' '}
+            {full ? `Over ${range === 24 ? '24h' : '7 days'}` : `Since ${dayHour(pts[0].t)}`}{' '}
             <b className={pct < 0 ? 'neg' : ''}>
               {pct > 0 ? '+' : ''}
               {pct.toFixed(1)}%
@@ -1009,11 +1020,20 @@ function ItemHistory({ server, base, selected, onClose }: { server: MockServer; 
         <span>
           Hourly history <InfoTip>One point per hour, changes only, kept 7 days.</InfoTip>
         </span>
+        <div className="seg ih-range" role="group" aria-label="Chart range">
+          {([24, 168] as const).map((h) => (
+            <button key={h} aria-pressed={range === h} onClick={() => setRange(h)}>
+              {h === 24 ? '24h' : '7d'}
+            </button>
+          ))}
+        </div>
       </div>
       <LineChart
-        label={`${plain(item.label)} over 7 days`}
+        label={`${plain(item.label)} over ${range === 24 ? '24 hours' : '7 days'}`}
         color={CYAN}
         endT={endT}
+        startT={startT}
+        ticks={range === 24 ? '6h' : 'day'}
         step
         zeroBase
         fmtValue={(n) => amount(n, item.kind)}

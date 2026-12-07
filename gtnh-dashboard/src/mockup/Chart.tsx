@@ -9,6 +9,8 @@ export interface Pt {
 interface Props {
   points: Pt[]
   endT: number // the line is held flat up to here (changes-only data)
+  startT?: number // fixed left edge (e.g. 7 days before endT); default: the first point
+  ticks?: 'day' | '6h' // x labels at midnights (weekday), or every 6 hours (time; weekday at midnight)
   color: string
   height?: number
   zeroBase?: boolean // start the y axis at 0 (honest for drops); totals zoom in instead
@@ -21,7 +23,7 @@ interface Props {
 const M = { l: 48, r: 10, t: 8, b: 22 }
 
 // Plain SVG line chart: no dependency. Hover or touch to read a value.
-export default function LineChart({ points, endT, color, height = 150, zeroBase, step, fmtTick = compact, fmtValue, label }: Props) {
+export default function LineChart({ points, endT, startT, ticks: tickMode = 'day', color, height = 150, zeroBase, step, fmtTick = compact, fmtValue, label }: Props) {
   const wrap = useRef<HTMLDivElement>(null)
   const [w, setW] = useState(600)
   const [hover, setHover] = useState<number | null>(null)
@@ -35,7 +37,7 @@ export default function LineChart({ points, endT, color, height = 150, zeroBase,
     return () => ro.disconnect()
   }, [])
 
-  const t0 = points[0].t
+  const t0 = startT ?? points[0].t
   const t1 = Math.max(endT, points[points.length - 1].t)
   const vals = points.map((p) => p.v)
   let lo = zeroBase ? 0 : Math.min(...vals)
@@ -56,11 +58,17 @@ export default function LineChart({ points, endT, color, height = 150, zeroBase,
   })
   if (step || points.length === 1) d += `H${x(t1)}`
 
-  // x ticks at local midnights
+  // x ticks at local midnights, or every 6 hours for short ranges
+  const every = tickMode === '6h' ? 6 : 24
   const ticks: number[] = []
-  const day = new Date(t0)
-  day.setHours(24, 0, 0, 0)
-  for (let t = day.getTime(); t < t1; t += 24 * 3600_000) ticks.push(t)
+  const first = new Date(t0)
+  first.setMinutes(0, 0, 0)
+  while (first.getTime() <= t0 || first.getHours() % every !== 0) first.setHours(first.getHours() + 1)
+  for (let t = first.getTime(); t < t1; t += every * 3600_000) ticks.push(t)
+  const tickLabel = (t: number) => {
+    const d = new Date(t)
+    return d.getHours() === 0 ? d.toLocaleDateString('en-GB', { weekday: 'short' }) : String(d.getHours()).padStart(2, '0') + ':00'
+  }
 
   const at = (t: number) => {
     let cur = points[0]
@@ -73,6 +81,7 @@ export default function LineChart({ points, endT, color, height = 150, zeroBase,
     const t = t0 + ((px - M.l) / (w - M.l - M.r)) * (t1 - t0)
     setHover(Math.min(t1, Math.max(t0, t)))
   }
+  const before = hover !== null && hover < points[0].t // left of the first point: nothing recorded yet
   const shown = hover === null ? at(t1) : at(hover)
   const shownT = hover === null ? t1 : hover
   const f = fmtValue ?? fmtTick
@@ -81,7 +90,7 @@ export default function LineChart({ points, endT, color, height = 150, zeroBase,
     <div ref={wrap} className="chart">
       <div className="chart-readout">
         <span>{hover === null ? 'now' : dayHour(shownT)}</span>
-        <strong style={{ color }}>{f(shown.v)}</strong>
+        {before ? <span>no data yet</span> : <strong style={{ color }}>{f(shown.v)}</strong>}
       </div>
       <svg
         width={w}
@@ -105,7 +114,7 @@ export default function LineChart({ points, endT, color, height = 150, zeroBase,
           <g key={t}>
             <line x1={x(t)} x2={x(t)} y1={M.t} y2={height - M.b} className="grid-line" />
             <text x={x(t)} y={height - 6} textAnchor="middle" className="axis">
-              {new Date(t).toLocaleDateString('en-GB', { weekday: 'short' })}
+              {tickLabel(t)}
             </text>
           </g>
         ))}
@@ -113,7 +122,7 @@ export default function LineChart({ points, endT, color, height = 150, zeroBase,
         {hover !== null && (
           <g>
             <line x1={x(hover)} x2={x(hover)} y1={M.t} y2={height - M.b} stroke="#fff" strokeOpacity={0.5} />
-            <circle cx={x(hover)} cy={y(shown.v)} r={4} fill={color} stroke="#25272c" strokeWidth={2} />
+            {!before && <circle cx={x(hover)} cy={y(shown.v)} r={4} fill={color} stroke="#25272c" strokeWidth={2} />}
           </g>
         )}
       </svg>
