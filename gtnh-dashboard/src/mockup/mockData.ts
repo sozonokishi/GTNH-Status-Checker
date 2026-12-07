@@ -21,6 +21,9 @@ import type {
 export type Scenario = 'busy' | 'heavy' | 'quiet' | 'idle' | 'stale'
 
 const HOUR = 3600_000
+// Proposed defaults for DROP_ALERT_MIN_SIZE (owner to confirm): one stack of items, 16 buckets of fluid.
+const DROP_MIN_ITEM = 64
+const DROP_MIN_FLUID = 16_000
 const MIN = 60_000
 
 function hash(s: string): number {
@@ -250,7 +253,11 @@ export function buildServer(scenario: Scenario, now: number): MockServer {
   const busy = scenario === 'busy' || scenario === 'stale'
   const heavy = scenario === 'heavy' ? heavySample(now, rows) : null
   const crafts = heavy ? heavy.crafts : busy ? CRAFTS_BUSY : scenario === 'quiet' ? CRAFTS_QUIET : []
-  const drops = heavy ? heavy.drops : busy ? busyDrops(now, rows) : []
+  //the server ignores drops from small amounts (DROP_ALERT_MIN_SIZE): the sample keeps them in
+  //its raw list on purpose (e.g. Eternal Magnetic Chassis 14 -> 6) so the filter can be seen working
+  const drops = (heavy ? heavy.drops : busy ? busyDrops(now, rows) : []).filter(
+    (d) => d.before >= (d.kind === 'fluid' ? DROP_MIN_FLUID : DROP_MIN_ITEM),
+  )
   const completed = heavy
     ? heavy.completed
     : busy
@@ -281,7 +288,7 @@ export function buildServer(scenario: Scenario, now: number): MockServer {
     },
     crafts: { status: 'Success', updated_at: iso(craftsAt), data: crafts },
     completed: { status: 'Success', hours: 1, data: completed },
-    drops: { status: 'Success', ratio: 0.25, window_hours: 1, data: drops },
+    drops: { status: 'Success', ratio: 0.25, window_hours: 1, min_item: DROP_MIN_ITEM, min_fluid: DROP_MIN_FLUID, data: drops },
     totalsHistory: totalsHistory(totals, now),
     inventoryRows: rows,
     stuckThreshold: threshold,

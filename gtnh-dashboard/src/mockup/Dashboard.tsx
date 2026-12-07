@@ -411,7 +411,10 @@ function Highlights({
         <div className="panel hl drops">
           <h2>
             <Icon name="down" /> Inventory drops <span className="count">{drops.length}</span>
-            <InfoTip>Fell {Math.round(server.drops.ratio * 100)}% or more within about an hour. Click one for its history.</InfoTip>
+            <InfoTip>
+              Fell {Math.round(server.drops.ratio * 100)}% or more within about an hour, from at least {compact(server.drops.min_item)} (items) or{' '}
+              {compact(server.drops.min_fluid / 1000)} buckets (fluids). Smaller amounts are ignored. Click one for its history.
+            </InfoTip>
           </h2>
           <ul className={listCls('drops')}>
             {shown('drops', drops).map((d) => {

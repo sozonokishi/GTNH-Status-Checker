@@ -59,6 +59,10 @@ export interface DropsResponse {
   status: 'Success'
   ratio: number // 0.25
   window_hours: number // 1
+  // PROPOSED: drops only count when the earlier amount was at least this much,
+  // so small stacks (14 -> 6 is "-57%") don't raise alerts. Items: count; fluids: mB.
+  min_item: number // 64 (one stack)
+  min_fluid: number // 16000 mB (16 buckets)
   data: Drop[]
 }
 

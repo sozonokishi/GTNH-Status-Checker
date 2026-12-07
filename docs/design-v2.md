@@ -189,6 +189,7 @@ Order agreed: split app.py (done, f631be5), then the dashboard, then request/can
 - The current snapshot is compared with the amount recorded at the latest hourly point at least 1 hour old. With hourly points, the window is effectively 1-2 hours.
 - A minimum previous amount filters noise (e.g. 4 -> 2).
 - Ratio, window and minimum are configurable by env (`DROP_ALERT_RATIO=0.25`, `DROP_ALERT_WINDOW_HOURS=1`, `DROP_ALERT_MIN_SIZE`). The minimum's default is still to be decided; it may differ for items and fluids (mB).
+  - Proposed in the mockup and accepted by the owner for now (2026-12-07; may be tuned once real drops are seen): separate minimums for items and fluids, applied to the earlier amount: 64 items (one stack) and 16,000 mB (16 buckets). That suggests two env vars, `DROP_ALERT_MIN_ITEM=64` and `DROP_ALERT_MIN_FLUID=16000`, instead of one `DROP_ALERT_MIN_SIZE`. `GET /inventory/drops` returns both values (`min_item`, `min_fluid`) so the page can explain the rule.
 
 **Completed crafts:**
 - The game only reports crafts in progress. So when `/update-crafts` arrives, a craft label present in the previous batch (within the 70 s window) but absent now is recorded as completed, with its last remaining size and the time.
