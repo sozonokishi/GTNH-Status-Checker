@@ -2,9 +2,9 @@ import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 
 import LineChart from './Chart'
 import { ago, amount, compact, exact, stuckColor } from './format'
 import { buildServer, craftDetail, itemHistory, queryInventory } from './mockData'
-import type { MockServer, Scenario } from './mockData'
+import type { ChangeHours, MockServer, Scenario } from './mockData'
 import Slot from './Slot'
-import type { CraftRow, Kind, SubItem } from './types'
+import type { Change, CraftRow, Kind, SubItem } from './types'
 import type { ReactNode } from 'react'
 import { McText, plain } from './mcText'
 import Icon from './StatusIcon'
@@ -626,11 +626,30 @@ function SubList({ title, word, items }: { title: string; word: string; items: S
 
 // --------------------------------------------------------------- inventory
 
+const WINDOW: Record<ChangeHours, string> = { 1: '1h', 24: '24h', 168: '7d' }
+
+function changeText(c: Change | null, hours: ChangeHours): string {
+  if (!c) return 'Too little stock to compare'
+  return `${c.pct > 0 ? '+' : c.pct < 0 ? '−' : ''}${Math.abs(c.pct).toFixed(1)}% in ${WINDOW[hours]}`
+}
+
+// "−41.5%" in red, "+12.0%" in green, "0%" grey; "—" when the item had too little stock to compare.
+function ChangeCell({ c, kind, hours }: { c: Change | null; kind: Kind; hours: ChangeHours }) {
+  if (!c) return <span className="muted" title="Too little stock at the start to compare">—</span>
+  const cls = Math.abs(c.pct) < 0.5 ? 'chg flat' : c.pct < 0 ? 'chg neg' : 'chg pos'
+  return (
+    <span className={cls} title={`${amount(c.before, kind)} ${WINDOW[hours]} ago`}>
+      {Math.abs(c.pct) < 0.5 ? '0%' : `${c.pct > 0 ? '+' : '−'}${Math.abs(c.pct).toFixed(1)}%`}
+    </span>
+  )
+}
+
 // A page is whole rows: as many columns as fit the width, and as many rows as fit the window
 // below the grid (at least 4). Re-measured when the window or the grid changes size.
 const ROW_GAP = 2
+// Also used for the list view: on a table body, "columns" comes out as 1 and a row is a table row.
 function useFitGrid() {
-  const gridRef = useRef<HTMLDivElement>(null)
+  const gridRef = useRef<HTMLElement>(null)
   const [fit, setFit] = useState({ cols: 18, rows: 4 })
   useLayoutEffect(() => {
     const measure = () => {
@@ -666,7 +685,9 @@ function Inventory({
 }) {
   const [search, setSearch] = useState('')
   const [kind, setKind] = useState<Kind | 'all'>('all')
-  const [sort, setSort] = useState<'label' | 'size'>('label')
+  const [sort, setSort] = useState<'label' | 'size' | 'change'>('label')
+  const [hours, setHours] = useState<ChangeHours>(24)
+  const [view, setView] = useState<'grid' | 'list'>('grid')
   const [order, setOrder] = useState<'asc' | 'desc'>('asc')
   const [empty, setEmpty] = useState(false)
   // Index of the first slot shown, not a page number, so the view stays put when a resize changes the page size.
@@ -675,19 +696,55 @@ function Inventory({
   const { gridRef, pageSize } = useFitGrid()
 
   const page = Math.floor(start / pageSize) + 1
-  const res = queryInventory(server, { search, kind, sort, order, include_empty: empty, page, page_size: pageSize })
+  const res = queryInventory(server, { search, kind, sort, order, change_hours: hours, include_empty: empty, page, page_size: pageSize })
+  const changeOf = (key: string) => res.changes?.[key] ?? null
   const pages = Math.max(1, Math.ceil(res.total / pageSize))
   const cur = Math.min(page, pages)
   const t = server.summary.totals
-  const sortBy = (s: 'label' | 'size') => {
+  const sortBy = (s: 'label' | 'size' | 'change') => {
     if (s === sort) setOrder(order === 'asc' ? 'desc' : 'asc')
     else {
       setSort(s)
-      setOrder(s === 'label' ? 'asc' : 'desc')
+      //name A-Z, amount biggest first, change biggest fall first
+      setOrder(s === 'size' ? 'desc' : 'asc')
     }
     setPage(1)
   }
-  const arrow = (s: string) => (sort === s ? (order === 'asc' ? ' ▲' : ' ▼') : '')
+  //the change window is only used when sorting by change or in the list (it has the change column)
+  const windowOff = sort !== 'change' && view !== 'list'
+  //Every sort button keeps room for its arrow (hidden when not selected), so picking a sort
+  //never changes button widths and nothing slides under the cursor.
+  // Hover hint on each sort button: what it does now, and what pressing it again does.
+  const SORT_WORDS = {
+    label: { asc: 'A to Z', desc: 'Z to A' },
+    size: { asc: 'smallest first', desc: 'largest first' },
+    change: { asc: 'biggest fall first', desc: 'biggest rise first' },
+  } as const
+  const sortTip = (k: 'label' | 'size' | 'change') => {
+    const w = SORT_WORDS[k]
+    const note = k === 'change' ? <span className="muted">Over the window picked next to it (1h, 24h, 7d).</span> : null
+    if (sort !== k)
+      return (
+        <>
+          <span>Sort {k === 'size' ? w.desc : w.asc}.</span>
+          {note}
+        </>
+      )
+    const other = order === 'asc' ? 'desc' : 'asc'
+    return (
+      <>
+        <span>
+          <b>Now: {w[order]}.</b> Press again for {w[other]}.
+        </span>
+        {note}
+      </>
+    )
+  }
+  const arrow = (s: string) => (
+    <span className={'arrow' + (sort === s ? '' : ' off')} aria-hidden={sort !== s}>
+      {sort === s && order === 'desc' ? '▼' : '▲'}
+    </span>
+  )
 
   return (
     <section className="panel">
@@ -695,7 +752,8 @@ function Inventory({
         Inventory
         <InfoTip>
           Hover a slot (long-press on a phone) for the exact amount; click it to open its 7-day history. Fluids are in mB. Sorting by
-          amount lists items first, then fluids, because a count and a volume can't be compared.
+          amount lists items first, then fluids, because a count and a volume can't be compared. Change compares each amount with 1 hour,
+          24 hours or 7 days ago; items that had less than a stack (16 buckets for fluids) then show "—", as their % would be noise.
         </InfoTip>
       </h2>
       <p className="strip">
@@ -730,11 +788,42 @@ function Inventory({
           ))}
         </div>
         <div className="seg" role="group" aria-label="Sort">
-          <button aria-pressed={sort === 'label'} onClick={() => sortBy('label')}>
-            Name{arrow('label')}
+          {(['label', 'size', 'change'] as const).map((k) => (
+            <Tip key={k} focusable={false} tip={sortTip(k)}>
+              <button aria-pressed={sort === k} onClick={() => sortBy(k)}>
+                {k === 'label' ? 'Name' : k === 'size' ? 'Amount' : 'Change'}
+                {arrow(k)}
+              </button>
+            </Tip>
+          ))}
+        </div>
+        {/* The change window only matters when sorting by change or showing the change column.
+            It stays in place and greys out otherwise, so the controls never shift under the cursor. */}
+        {/* While greyed it explains itself with the shared tooltip (hover, Tab or tap). A plain title
+            doesn't work here: browsers show no tooltip over disabled buttons. */}
+        <Tip className="seg-tip" off={!windowOff} tip="Used when sorting by Change, or in List view.">
+          <div className="seg" role="group" aria-label="Change over">
+            {([1, 24, 168] as const).map((h) => (
+              <button
+                key={h}
+                aria-pressed={hours === h}
+                disabled={windowOff}
+                onClick={() => {
+                  setHours(h)
+                  if (sort === 'change') setPage(1)
+                }}
+              >
+                {WINDOW[h]}
+              </button>
+            ))}
+          </div>
+        </Tip>
+        <div className="seg view-seg" role="group" aria-label="View">
+          <button aria-pressed={view === 'grid'} onClick={() => setView('grid')}>
+            Grid
           </button>
-          <button aria-pressed={sort === 'size'} onClick={() => sortBy('size')}>
-            Amount{arrow('size')}
+          <button aria-pressed={view === 'list'} onClick={() => setView('list')}>
+            List
           </button>
         </div>
         <label className="check">
@@ -752,8 +841,8 @@ function Inventory({
 
       {res.items.length === 0 ? (
         <p className="empty">No match{search ? ` for "${search}"` : ''}.</p>
-      ) : (
-        <div className="slots" ref={gridRef}>
+      ) : view === 'grid' ? (
+        <div className="slots" ref={gridRef as React.RefObject<HTMLDivElement>}>
           {res.items.map((r) => (
             <Slot
               key={r.item_key}
@@ -763,11 +852,55 @@ function Inventory({
               kind={r.kind}
               craftable={r.craftable}
               name={r.name}
+              //sorted by change: say the change in the slot's tooltip
+              note={sort === 'change' ? changeText(changeOf(r.item_key), hours) : undefined}
               selected={selected === r.item_key}
               onClick={() => onItem(r.item_key)}
             />
           ))}
         </div>
+      ) : (
+        <table className="inv-table">
+          <thead>
+            <tr>
+              <th scope="col">
+                <button onClick={() => sortBy('label')}>Item{arrow('label')}</button>
+              </th>
+              <th scope="col" className="num">
+                <button onClick={() => sortBy('size')}>Amount{arrow('size')}</button>
+              </th>
+              <th scope="col" className="num">
+                <button onClick={() => sortBy('change')}>
+                  Change {WINDOW[hours]}
+                  {arrow('change')}
+                </button>
+              </th>
+              <th scope="col">Craftable</th>
+            </tr>
+          </thead>
+          <tbody ref={gridRef as React.RefObject<HTMLTableSectionElement>}>
+            {res.items.map((r) => (
+              <tr key={r.item_key} className={selected === r.item_key ? 'selected' : undefined} onClick={() => onItem(r.item_key)}>
+                <td>
+                  {/* the row is clickable; this button is the keyboard / screen reader way in */}
+                  <button className="row-open" onClick={(e) => (e.stopPropagation(), onItem(r.item_key))}>
+                    <Slot itemKey={r.item_key} label={r.label} size={r.size} kind={r.kind} craftable={r.craftable} name={r.name} px={32} noAmount />
+                    <span className="name" title={plain(r.label)}>
+                      <McText text={r.label} />
+                    </span>
+                  </button>
+                </td>
+                <td className="num" title={exact(r.size, r.kind)}>
+                  {r.size === 0 ? <span className="muted">None</span> : amount(r.size, r.kind)}
+                </td>
+                <td className="num">
+                  <ChangeCell c={changeOf(r.item_key)} kind={r.kind} hours={hours} />
+                </td>
+                <td>{r.craftable ? <span className="yes">Yes</span> : <span className="muted">No</span>}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
       )}
 
       <div className="pager">

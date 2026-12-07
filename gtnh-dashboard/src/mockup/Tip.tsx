@@ -4,8 +4,8 @@
 //   <Tip tip="Explanation">anything</Tip>   wraps something that already exists (a chip, a tag)
 //   <InfoTip>Explanation</InfoTip>          a small (i) icon to put after a heading
 
-import { useId, useRef, useState } from 'react'
-import type { ReactNode } from 'react'
+import { cloneElement, isValidElement, useId, useRef, useState } from 'react'
+import type { ReactElement, ReactNode } from 'react'
 
 export function Tip({
   tip,
@@ -13,17 +13,23 @@ export function Tip({
   className,
   align = 'start',
   label,
+  off,
+  focusable = true,
 }: {
   tip: ReactNode
   children: ReactNode
   className?: string
   align?: 'start' | 'end' // start: opens from the left edge towards the right; end: the other way
   label?: string // accessible name, when the wrapped thing has no text of its own
+  off?: boolean // no tooltip and no extra Tab stop right now; the wrapper stays so the layout doesn't change
+  focusable?: boolean // false: the wrapped thing is already focusable (a button), so the wrapper adds no Tab stop
 }) {
   const id = useId()
   const [closed, setClosed] = useState(false)
+  const [tapped, setTapped] = useState(false) // phones: a tap opens it, a tap elsewhere closes it
   const [side, setSide] = useState(align)
   const box = useRef<HTMLSpanElement>(null)
+  if (off) return <span className={'has-tip' + (className ? ' ' + className : '')}>{children}</span>
   //Just before it shows: if it would run off either edge of the screen, open it the other way.
   const place = (e: { currentTarget: HTMLElement }) => {
     const t = e.currentTarget.getBoundingClientRect()
@@ -34,12 +40,18 @@ export function Tip({
   }
   return (
     <span
-      className={'has-tip' + (closed ? ' tip-closed' : '') + (className ? ' ' + className : '')}
+      className={'has-tip' + (closed ? ' tip-closed' : '') + (tapped ? ' tip-open' : '') + (className ? ' ' + className : '')}
       onMouseEnter={place}
       onFocus={place}
-      tabIndex={0}
+      onPointerDown={(e) => {
+        if (focusable && e.pointerType === 'touch') {
+          place(e)
+          setTapped(!tapped)
+        }
+      }}
+      tabIndex={focusable ? 0 : undefined}
       aria-label={label}
-      aria-describedby={id}
+      aria-describedby={focusable ? id : undefined}
       onKeyDown={(e) => {
         //first Esc closes the tooltip only (not the item window it may sit in); the next one goes on as usual
         if (e.key === 'Escape' && !closed) {
@@ -49,9 +61,14 @@ export function Tip({
         }
       }}
       onMouseLeave={() => setClosed(false)}
-      onBlur={() => setClosed(false)}
+      onBlur={() => {
+        setClosed(false)
+        setTapped(false)
+      }}
     >
-      {children}
+      {!focusable && isValidElement(children)
+        ? cloneElement(children as ReactElement<{ 'aria-describedby'?: string }>, { 'aria-describedby': id })
+        : children}
       <span ref={box} className={'tip-box ' + side} role="tooltip" id={id}>
         {tip}
       </span>

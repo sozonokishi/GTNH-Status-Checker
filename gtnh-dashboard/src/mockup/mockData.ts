@@ -2,6 +2,7 @@
 // Each exported function mimics one endpoint, so a real fetch can replace it later.
 import { plain } from './mcText'
 import type {
+  Change,
   CompletedCraftsResponse,
   CraftDetailResponse,
   CraftRow,
@@ -297,11 +298,14 @@ export function buildServer(scenario: Scenario, now: number): MockServer {
 
 // ----------------------------------------------------------------- endpoints
 
+export type ChangeHours = 1 | 24 | 168
+
 export interface InventoryQuery {
   search: string
   kind: Kind | 'all'
-  sort: 'label' | 'size'
+  sort: 'label' | 'size' | 'change'
   order: 'asc' | 'desc'
+  change_hours: ChangeHours // window for the change column and the change sort
   include_empty: boolean
   page: number
   page_size: number
@@ -316,7 +320,16 @@ export function queryInventory(s: MockServer, q: InventoryQuery): InventoryRespo
       (!needle || plain(r.label).toLowerCase().includes(needle) || r.name.toLowerCase().includes(needle)),
   )
   const dir = q.order === 'asc' ? 1 : -1
+  const ch = changesFor(s, q.change_hours)
   list = [...list].sort((a, b) => {
+    if (q.sort === 'change') {
+      // biggest fall first (asc) or biggest rise first (desc); items with too little stock to
+      // compare always go last, by name
+      const ca = ch.get(a.item_key) ?? null
+      const cb = ch.get(b.item_key) ?? null
+      if (!ca || !cb) return ca ? -1 : cb ? 1 : plain(a.label).localeCompare(plain(b.label))
+      return (ca.pct - cb.pct) * dir || plain(a.label).localeCompare(plain(b.label))
+    }
     if (q.sort === 'size') {
       // /inventory mixes units (items = count, fluids = mB); group by kind so
       // sorting by amount never compares a count with millibuckets.
@@ -325,14 +338,37 @@ export function queryInventory(s: MockServer, q: InventoryQuery): InventoryRespo
     }
     return plain(a.label).localeCompare(plain(b.label)) * dir
   })
+  const items = list.slice((q.page - 1) * q.page_size, q.page * q.page_size)
   return {
     status: 'Success',
     updated_at: s.summary.inventory_updated_at,
     total: list.length,
     page: q.page,
     page_size: q.page_size,
-    items: list.slice((q.page - 1) * q.page_size, q.page * q.page_size),
+    items,
+    changes: Object.fromEntries(items.map((r) => [r.item_key, ch.get(r.item_key) ?? null])),
   }
+}
+
+// Change over the last 1 / 24 / 168 hours for every stocked item, from the same made-up history
+// as the item window's chart. Worked out once per sample and window, then cached.
+const changeCache = new WeakMap<MockServer, Map<ChangeHours, Map<string, Change | null>>>()
+function changesFor(s: MockServer, hours: ChangeHours): Map<string, Change | null> {
+  let byWindow = changeCache.get(s)
+  if (!byWindow) changeCache.set(s, (byWindow = new Map()))
+  let m = byWindow.get(hours)
+  if (m) return m
+  m = new Map()
+  const drops = new Map(s.drops.data.map((d) => [d.item_key, d]))
+  for (const item of s.inventoryRows) {
+    if (item.size === 0 && !item.craftable) continue
+    const v = historyValues(item, drops.get(item.item_key))
+    const before = v[HOURS - 1 - hours] ?? v[0]
+    const min = item.kind === 'fluid' ? DROP_MIN_FLUID : DROP_MIN_ITEM
+    m.set(item.item_key, before >= min ? { before, pct: Math.round(((item.size - before) / before) * 1000) / 10 } : null)
+  }
+  byWindow.set(hours, m)
+  return m
 }
 
 function hourStart(now: number) {
@@ -361,11 +397,10 @@ function totalsHistory(cur: MockServer['summary']['totals'], now: number): Total
   return { status: 'Success', days: 7, points }
 }
 
-export function itemHistory(s: MockServer, itemKey: string, now: number): ItemHistoryResponse {
-  const item = s.inventoryRows.find((x) => x.item_key === itemKey)!
-  const drop = s.drops.data.find((d) => d.item_key === itemKey)
+// One amount per hour for the last 7 days, oldest first; the last value is the current amount.
+function historyValues(item: InventoryRow, drop: Drop | undefined): number[] {
+  const itemKey = item.item_key
   const r = rng(hash(itemKey))
-  const h0 = hourStart(now)
   const v: number[] = new Array(HOURS)
   v[HOURS - 1] = item.size
   // A drop landed within the last hour or two; the walk starts from `before`.
@@ -384,6 +419,14 @@ export function itemHistory(s: MockServer, itemKey: string, now: number): ItemHi
     v[i] = r() < 0.55 ? base : Math.max(0, Math.round(base * (1 + (r() - 0.5) * 2 * volatility)))
   }
   if (item.size === 0) v.fill(0)
+  return v
+}
+
+export function itemHistory(s: MockServer, itemKey: string, now: number): ItemHistoryResponse {
+  const item = s.inventoryRows.find((x) => x.item_key === itemKey)!
+  const drop = s.drops.data.find((d) => d.item_key === itemKey)
+  const h0 = hourStart(now)
+  const v = historyValues(item, drop)
   const pts: HistoryPoint[] = []
   for (let i = 0; i < HOURS; i++) {
     if (i === 0 || v[i] !== v[i - 1]) pts.push({ t: iso(h0 - (HOURS - 1 - i) * HOUR), size: v[i] })

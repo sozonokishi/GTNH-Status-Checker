@@ -91,7 +91,16 @@ ul { list-style: none; }
 .seg { display: inline-flex; background: var(--raised); box-shadow: var(--bevel); }
 .seg button { background: transparent; border: 0; padding: 6px 12px; font-size: 12px; border-right: 1px solid var(--hair); }
 .seg button:last-child { border-right: 0; }
+.seg > .has-tip:last-child > button { border-right: 0; } /* buttons wrapped in a tooltip: the tip box follows the button */
 .seg button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); font-weight: 600; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4); }
+/* sort arrow: always takes its space, invisible when that sort isn't selected */
+.arrow { margin-left: 0.35em; }
+.arrow.off { visibility: hidden; }
+/* greyed out but kept in place (e.g. the change window when nothing uses it), so controls never shift */
+.seg button:disabled { opacity: 0.4; pointer-events: none; } /* let hover reach the wrapper's tooltip */
+.seg-tip { display: inline-flex; }
+.seg-tip[tabindex] { cursor: not-allowed; }
+.seg button:disabled[aria-pressed="true"] { background: var(--line); color: var(--text); box-shadow: none; }
 .btn { background: var(--raised); border: 0; box-shadow: var(--bevel); padding: 6px 14px; font-size: 12px; }
 .btn:hover:not(:disabled) { background: #3a3d44; }
 .btn:disabled { color: #6b6b72; cursor: default; }
@@ -116,12 +125,13 @@ ul { list-style: none; }
 /* Shared tooltip (Tip.tsx): hover, keyboard focus or tap opens it; Esc closes it.
    It resets the font, so it reads the same inside a pixel-font uppercase heading. */
 .has-tip { position: relative; }
-.tip-box { display: none; position: absolute; z-index: 40; top: calc(100% + 6px); left: -1px; width: max-content; max-width: 280px; flex-direction: column; gap: 3px; padding: 7px 10px; background: var(--bg, #1b1c20); border: 1px solid var(--line); box-shadow: 0 4px 14px rgb(0 0 0 / 0.45); font: 400 12px/1.35 var(--font-ui); text-transform: none; letter-spacing: 0; color: var(--text); text-align: left; white-space: normal; }
+.tip-box { display: none; position: absolute; z-index: 40; top: calc(100% + 6px); left: -1px; width: max-content; max-width: 280px; flex-direction: column; gap: 3px; padding: 7px 10px; background: var(--bg, #1b1c20); border: 1px solid var(--line); box-shadow: 0 4px 14px rgb(0 0 0 / 0.45); pointer-events: none; font: 400 12px/1.35 var(--font-ui); text-transform: none; letter-spacing: 0; color: var(--text); text-align: left; white-space: normal; }
 .tip-box.end { left: auto; right: -1px; }
 .tip-box b { font-weight: 600; }
 .tip-box .muted { color: var(--muted); }
 /* :focus (not just :focus-visible) so a tap on a phone opens it too */
-.has-tip:hover > .tip-box, .has-tip:focus > .tip-box { display: flex; }
+/* keyboard focus shows it, a mouse click doesn't (it would stay open after the mouse moves away) */
+.has-tip:hover > .tip-box, .has-tip:focus-visible > .tip-box, .has-tip:has(> :focus-visible) > .tip-box, .has-tip.tip-open > .tip-box { display: flex; }
 .has-tip.tip-closed > .tip-box { display: none; }
 /* the (i) after a heading */
 /* Sized from the heading's font, and lowered so its middle lines up with the middle of the
@@ -249,6 +259,25 @@ button:hover > .chev { border-color: var(--text); }
 .check { font-size: 12px; color: var(--muted); display: inline-flex; gap: 6px; align-items: center; }
 /* Flat grid like gtnhplanner: icons sit on the panel, no wells or bevels */
 .slots { display: grid; grid-template-columns: repeat(auto-fill, 40px); gap: 2px; padding: 0; justify-content: start; }
+/* Inventory list view */
+.view-seg { margin-left: auto; }
+.inv-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.inv-table th { text-align: left; font-weight: 400; color: var(--muted); font-size: 12px; border-bottom: 1px solid var(--line); padding: 0 10px 6px; white-space: nowrap; }
+.inv-table th button { background: none; border: 0; padding: 0; color: inherit; font: inherit; cursor: pointer; }
+.inv-table th button:hover { color: var(--text); }
+.inv-table td { padding: 3px 10px; border-bottom: 1px solid var(--hair); vertical-align: middle; }
+.inv-table .num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.inv-table tbody tr { cursor: pointer; }
+.inv-table tbody tr:hover { background: var(--raised); }
+.inv-table tbody tr.selected { box-shadow: inset 2px 0 0 var(--accent); }
+.inv-table .row-open { display: flex; align-items: center; gap: 10px; width: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; }
+.inv-table .row-open .name { font-weight: 400; }
+.inv-table .muted { color: var(--muted); }
+.inv-table .yes { color: var(--good); }
+.chg { font-weight: 600; }
+.chg.neg { color: var(--bad); }
+.chg.pos { color: var(--good); }
+.chg.flat { color: var(--muted); font-weight: 400; }
 .pager { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin-top: 10px; font-size: 12px; color: var(--muted); }
 
 /* slots: the core visual */
@@ -311,6 +340,9 @@ button.slot:hover { box-shadow: inset 0 0 0 1px var(--accent); }
 @media (max-width: 640px) {
   .page { padding: 0 10px 40px; }
   .top h1 { font-size: 15px; }
+  /* phones: the list drops its Craftable column to fit */
+  .inv-table th:nth-child(4), .inv-table td:nth-child(4) { display: none; }
+  .view-seg { margin-left: 0; }
   /* phones: keep tooltips narrower than the screen (Tip.tsx picks the side that fits) */
   .tip-box { max-width: calc(100vw - 40px); }
   .crow { grid-template-columns: auto minmax(0, 1fr) 14px; }

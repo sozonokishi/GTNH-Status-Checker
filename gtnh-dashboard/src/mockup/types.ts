@@ -112,6 +112,15 @@ export interface InventoryResponse {
   page: number
   page_size: number
   items: InventoryRow[]
+  // PROPOSED (with ?change_hours=1|24|168): each listed item's change over that window,
+  // from inventory history. null = too little stock at the start to compare (below the
+  // drop minimums), so the % would be noise. Also lets the server sort by change.
+  changes?: Record<string, Change | null>
+}
+
+export interface Change {
+  before: number // amount at the start of the window
+  pct: number // -41.5 = fell 41.5%
 }
 
 // GET /summary  (proposed): everything the top of the page needs in one cheap call
