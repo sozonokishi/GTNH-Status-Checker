@@ -370,8 +370,15 @@ export function itemHistory(s: MockServer, itemKey: string, now: number): ItemHi
   v[HOURS - 1] = item.size
   // A drop landed within the last hour or two; the walk starts from `before`.
   v[HOURS - 2] = drop ? drop.before : item.size
+  // Sample variety: about half the drops are a steady drain over the last ~12 hours
+  // (still falling), the rest a one-off spend (flat, then one step down).
+  let from = HOURS - 3
+  if (drop && hash(itemKey) % 2 === 0) {
+    for (let k = 3; k <= 13; k++) v[HOURS - k] = Math.round(v[HOURS - k + 1] * 1.12)
+    from = HOURS - 14
+  }
   const volatility = item.size > 0 ? 0.04 + r() * 0.1 : 0
-  for (let i = HOURS - 3; i >= 0; i--) {
+  for (let i = from; i >= 0; i--) {
     // Most hours nothing changes (the server stores changes only).
     const base = v[i + 1]
     v[i] = r() < 0.55 ? base : Math.max(0, Math.round(base * (1 + (r() - 0.5) * 2 * volatility)))

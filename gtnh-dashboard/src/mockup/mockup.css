@@ -226,6 +226,9 @@ button:hover > .chev { border-color: var(--text); }
 .ico { flex: none; vertical-align: -0.125em; }
 .hl h2 .ico { margin-right: 2px; }
 .pct { display: inline-flex; align-items: center; gap: 3px; }
+/* 24h trend on a drop row, in the drop colour */
+.spark { flex: none; color: var(--bad); opacity: 0.85; }
+.pct { min-width: 64px; justify-content: flex-end; }
 .detail { padding: 4px 10px 10px 44px; border-bottom: 1px solid var(--hair); background: var(--sunken); }
 .sublist h4 { font-family: var(--font-pixel); font-size: 11px; font-weight: 400; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); margin: 10px 0 4px; }
 /* same layout as a craft row; the right padding lines the status up with the craft's status

@@ -8,6 +8,7 @@ import type { CraftRow, Kind, SubItem } from './types'
 import type { ReactNode } from 'react'
 import { McText, plain } from './mcText'
 import Icon from './StatusIcon'
+import Sparkline from './Sparkline'
 import { InfoTip, Tip } from './Tip'
 
 const SCENARIOS: { id: Scenario; label: string }[] = [
@@ -157,7 +158,7 @@ export default function Dashboard() {
 
         {page === 'dashboard' && (
           <>
-            <Highlights server={server} now={now} craftsStale={craftsStale} invStale={invStale} onItem={openItem} />
+            <Highlights server={server} now={now} base={base} craftsStale={craftsStale} invStale={invStale} onItem={openItem} />
             {/* Favorites panel hidden until the feature exists (design review, 2026-12-07) */}
           </>
         )}
@@ -304,12 +305,14 @@ function ShowAll({ total, open, onToggle }: { total: number; open: boolean; onTo
 function Highlights({
   server,
   now,
+  base,
   craftsStale,
   invStale,
   onItem,
 }: {
   server: MockServer
   now: number
+  base: number // the sample's own "now", which item history is built from
   craftsStale: boolean
   invStale: boolean
   onItem: (key: string) => void
@@ -432,6 +435,11 @@ function Highlights({
                         <span title={exact(d.after, d.kind)}>{amount(d.after, d.kind)}</span>
                       </span>
                     </div>
+                    <Sparkline
+                      points={itemHistory(server, d.item_key, base).points}
+                      endT={Math.floor(base / 3600_000) * 3600_000}
+                      label={`Last 24 hours of ${plain(d.label)}`}
+                    />
                     <span className="pct" aria-label={`down ${Math.abs(d.pct_change).toFixed(1)} percent`}>
                       <Icon name="down" />
                       {Math.abs(d.pct_change).toFixed(1)}%
