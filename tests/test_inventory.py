@@ -462,7 +462,8 @@ for label, body in [("entry not object", [5]),
                     ("activeItems missing", [{k: v for k, v in cpu_ok.items() if k != "activeItems"}]),
                     ("pending item bad label", [{**cpu_ok, "pendingItems": [{"label": 5, "size": 1}]}]),
                     ("active item size string", [{**cpu_ok, "activeItems": [{"label": "a", "size": "2"}]}]),
-                    ("size beyond int32", [{**cpu_ok, "finalOutput": {"label": "Z", "size": 2**31}}])]:
+                    ("size beyond int64", [{**cpu_ok, "finalOutput": {"label": "Z", "size": 2**63}}]),
+                    ("sub-item size beyond int64", [{**cpu_ok, "pendingItems": [{"label": "a", "size": -2**63 - 1}]}])]:
     r = post("/update-crafts", body)
     check(f"/update-crafts {label} -> 400", r.status_code == 400 and r.get_json()["status"] == "Error", (r.status_code, r.get_data()[:60]))
 with appmod.app.app_context():
@@ -563,6 +564,47 @@ for bad_id in [detail_id + 100000, 0, 2**31 - 1, 2**31, 10**20]:
           (r.status_code, r.get_data()[:80]))
 r = client.get("/api/crafts/abc")
 check("non-numeric craft id -> 404 (route does not match)", r.status_code == 404, r.status_code)
+
+# ---------------------------------------------------------------- hotfix: craft amounts above 2^31 (live outage 2026-12-07)
+# A fluid craft (Mutated Living Solder, ~1e9 mB and rising) passed 2^31 and every /update-crafts post got a 400.
+# On Postgres this also proves the columns are BIGINT (an INTEGER column would raise "integer out of range" -> 500).
+BIG = [{"isBusy": True, "finalOutput": {"label": "Mutated Living Solder", "size": 3_233_867_572},
+        "pendingItems": [{"label": "Big Pending", "size": 4_503_599_627_370_495}, {"label": "Float Amount", "size": 3.0e9}],
+        "activeItems": [{"label": "Big Active", "size": 2**63 - 1}]}]
+r = post("/update-crafts", BIG)
+check("craft amounts above 2^31 accepted (finalOutput, sub-items, float-written whole number)",
+      r.status_code == 200 and r.get_json()["status"] == "Success", (r.status_code, r.get_data()[:120]))
+with appmod.app.app_context():
+    big = appmod.Crafts.query.filter_by(final_label="Mutated Living Solder").order_by(appmod.Crafts.id.desc()).first()
+    big_id = big.id if big else None
+    check("big remaining_size stored exactly", big is not None and big.remaining_size == 3_233_867_572, big and big.remaining_size)
+d = client.get(f"/api/crafts/{big_id}").get_json() if big_id else {}
+check("big sub-item sizes read back exactly", {(i["label"], i["size"]) for i in d.get("pending", []) + d.get("active", [])} ==
+      {("Big Pending", 4_503_599_627_370_495), ("Float Amount", 3_000_000_000), ("Big Active", 2**63 - 1)}, d)
+r = post("/update-crafts", BIG)
+with appmod.app.app_context():
+    latest = appmod.Crafts.query.filter_by(final_label="Mutated Living Solder").order_by(appmod.Crafts.id.desc()).first()
+check("identical big craft posted again -> stuck_count 1 (comparison works with big numbers)",
+      r.status_code == 200 and latest.stuck_count == 1, latest.stuck_count)
+j = client.get("/get-crafts?latest=true").get_json()
+check("/get-crafts returns the big remaining_size", any(c["remaining_size"] == 3_233_867_572 for c in j["data"]), j)
+#SQLite's INTEGER is already 64-bit, so the tests above pass even with Integer models; this proves the model change itself
+_pg = __import__("sqlalchemy.dialects.postgresql", fromlist=["x"]).dialect()
+for col in (models.Crafts.remaining_size, models.PendingItems.pending_size, models.ActiveItems.active_size):
+    check(f"{col} compiles to BIGINT on Postgres", str(col.type.compile(dialect=_pg)) == "BIGINT", str(col.type.compile(dialect=_pg)))
+if ON_POSTGRES:
+    with appmod.app.app_context():
+        types_ = dict(appmod.db.session.execute(appmod.db.text(
+            "SELECT table_name || '.' || column_name, data_type FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND column_name IN ('remaining_size','pending_size','active_size')")).all())
+    check("Postgres craft amount columns are bigint", set(types_.values()) == {"bigint"} and len(types_) == 3, types_)
+
+#a refused post says what was wrong (and logs it), since the in-game script can't read the reply body
+r = post("/update-crafts", [{"isBusy": True, "finalOutput": {"label": "Too Big", "size": 2**63}, "pendingItems": [], "activeItems": []}])
+msg = (r.get_json() or {}).get("message", "")
+check("refusal message names the label and size", r.status_code == 400 and "'Too Big'" in msg and str(2**63) in msg, msg)
+r = post("/update-crafts", [{"isBusy": True, "finalOutput": {"label": "Ok", "size": 1}, "pendingItems": None, "activeItems": []}])
+check("refusal message for a non-list sub-item field names the type", r.status_code == 400 and "NoneType" in r.get_json()["message"], r.get_json())
 
 print("\nFAILURES:", failures if failures else "none")
 sys.exit(1 if failures else 0)

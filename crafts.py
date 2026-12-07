@@ -1,10 +1,10 @@
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request, jsonify, current_app
 from sqlalchemy import delete
 from datetime import datetime, UTC, timedelta
 
 from extensions import db
 from models import Crafts, PendingItems, ActiveItems
-from common import require_write_key, error_reply, to_int, boolean_mapper, MAX_INT32
+from common import require_write_key, error_reply, to_int, boolean_mapper, MAX_INT32, MAX_INT64
 
 crafts_bp = Blueprint("crafts", __name__)
 
@@ -18,8 +18,19 @@ def check_cpu_list(data):
         return "Body must be a JSON list of CPU objects."
 
     def good_item(entry):
-        return (isinstance(entry, dict) and isinstance(entry.get("label"), str) and len(entry["label"]) <= 255
-                and to_int(entry.get("size")) is not None and abs(to_int(entry["size"])) <= MAX_INT32)
+        ok = (isinstance(entry, dict) and isinstance(entry.get("label"), str) and len(entry["label"]) <= 255
+              and to_int(entry.get("size")) is not None and abs(to_int(entry["size"])) <= MAX_INT64)
+        if ok:
+            #store a real int: a float such as 3.0e9 next to big ints in one insert could otherwise be rounded
+            entry["size"] = to_int(entry["size"])
+        return ok
+
+    def describe(entry):
+        #what the bad entry looked like, for the log (labels and amounts only; nothing secret)
+        if not isinstance(entry, dict):
+            return f"got {type(entry).__name__}"
+        label = entry.get("label")
+        return f"label={str(label)[:80]!r} (len {len(label) if isinstance(label, str) else '-'}), size={entry.get('size')!r}"
 
     for position, cpu in enumerate(data):
         if not isinstance(cpu, dict):
@@ -28,14 +39,17 @@ def check_cpu_list(data):
         if cpu.get("isBusy") != True or cpu.get("finalOutput") is None:
             continue
         if not good_item(cpu["finalOutput"]):
-            return f"Entry {position}: 'finalOutput' needs a string 'label' and an integer 'size'."
+            return f"Entry {position}: 'finalOutput' needs a string 'label' and an integer 'size' ({describe(cpu['finalOutput'])})."
         for key in ("pendingItems", "activeItems"):
             items = cpu.get(key)
             if items == {}:
                 #some Lua JSON libraries write an empty table as {}; the old code accepted it, so keep doing so
                 items = cpu[key] = []
-            if not isinstance(items, list) or not all(good_item(i) for i in items):
-                return f"Entry {position}: '{key}' must be a list of objects with a string 'label' and an integer 'size'."
+            if not isinstance(items, list):
+                return f"Entry {position}: '{key}' must be a list (got {type(items).__name__})."
+            for item in items:
+                if not good_item(item):
+                    return f"Entry {position}: '{key}' must be a list of objects with a string 'label' and an integer 'size' ({describe(item)})."
     return None
 
 #APIs
@@ -47,6 +61,8 @@ def update_crafts():
         data = [] #some Lua JSON libraries write an empty table as {}
     problem = check_cpu_list(data)
     if problem:
+        #logged because the in-game script can't read a 4xx body (its internet card raises on 4xx), so Render's log is the only place to see why
+        current_app.logger.warning("update-crafts refused (400): %s", problem)
         return error_reply(problem, 400)
 
     cpus = [cpu for cpu in data if cpu.get("isBusy")==True]

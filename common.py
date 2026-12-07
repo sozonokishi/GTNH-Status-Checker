@@ -4,6 +4,7 @@ from functools import wraps
 from datetime import datetime, UTC
 
 MAX_INT32 = 2**31 - 1 #Postgres Integer limit; ids, counts, seq, page must stay inside it
+MAX_INT64 = 2**63 - 1 #Postgres BigInteger limit; amounts (item counts, fluid mB)
 
 
 #Some functions

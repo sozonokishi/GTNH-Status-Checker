@@ -12,7 +12,9 @@ class Crafts(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
     final_label = db.Column(db.String(255), nullable=False)
-    remaining_size = db.Column(db.Integer, nullable=False)
+    #BigInteger (2026-12-07): fluid crafts exceed 2^31 mB (a Mutated Living Solder craft at ~1e9 and rising blocked every post).
+    #Live tables changed by hand: see docs/db-changes.md.
+    remaining_size = db.Column(db.BigInteger, nullable=False)
     stuck_count = db.Column(db.Integer, default=0)
     created_time = db.Column(db.DateTime, default=func.now(), nullable=False)
     batch_id = db.Column(db.Integer, default=None)
@@ -26,7 +28,7 @@ class PendingItems(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
     pending_label = db.Column(db.String(255), nullable=False)
-    pending_size = db.Column(db.Integer, nullable=False)
+    pending_size = db.Column(db.BigInteger, nullable=False)
     created_time = db.Column(db.DateTime, default=func.now(), nullable=False)
 
     craft_id = db.Column(db.Integer, db.ForeignKey("crafts.id", ondelete="CASCADE"), nullable=False)
@@ -39,7 +41,7 @@ class ActiveItems(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
     active_label = db.Column(db.String(255), nullable=False)
-    active_size = db.Column(db.Integer, nullable=False)
+    active_size = db.Column(db.BigInteger, nullable=False)
     created_time = db.Column(db.DateTime, default=func.now(), nullable=False)
 
     craft_id = db.Column(db.Integer, db.ForeignKey("crafts.id", ondelete="CASCADE"), nullable=False)
