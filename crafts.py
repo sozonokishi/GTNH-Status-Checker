@@ -192,7 +192,11 @@ def get_crafts():
 
 @crafts_bp.route("/api/crafts/<int:crafts_id>", methods=["GET"])
 def get_crafts_detail(crafts_id):
-    craft = Crafts.query.get(crafts_id) #get the row based on the primary key value
+    #ids above the Integer range can't exist (and SQLite would raise on them), so they are simply unknown
+    craft = db.session.get(Crafts, crafts_id) if crafts_id <= MAX_INT32 else None
+    if craft is None:
+        #unknown id, or a craft already deleted by the 14-day cleanup: JSON 404 instead of a 500 page
+        return error_reply("Unknown craft id.", 404)
     data = {}
 
     data["active"] = [{"label":active_item.active_label, "size": active_item.active_size} for active_item in craft.active]

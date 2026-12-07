@@ -174,6 +174,11 @@ export default function App(){
       try {
         const endpoint = `https://gtnh-status-checker.onrender.com/api/crafts/${id}`;
         const response = await fetch(endpoint);
+        //an unknown or already-deleted craft now gets a JSON 404; leave the row as it is instead of rendering undefined lists
+        if (!response.ok) {
+          console.log(`Craft ${id} not found (HTTP ${response.status})`);
+          return;
+        }
         const data:CraftSub = await response.json();
 
         setExpandedCraftDetails((expandedCraftDetails) => ({

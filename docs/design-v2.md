@@ -1,6 +1,6 @@
-# GTNH-Status-Checker v2 design (draft)
+# GTNH-Status-Checker v2 design
 
-Status: **draft for owner review**, 2026-11-29; owner answers to section 11 recorded 2026-12-05. Nothing here is built yet.
+Status: drafted 2026-11-29; owner answers to section 11 recorded 2026-12-05. As of 2026-12-07, phases 0 and 1 are built and live (see section 10); the dashboard backend (section 5b) is being planned. Lines marked SUPERSEDED were replaced by later owner decisions.
 
 Hosting (as of 2026-12-05): Flask API on Render, Postgres database on Supabase, dashboard on Vercel (https://gtnh-status-checker.vercel.app/).
 Decisions already made by the owner are marked **(decided)**. Open questions are collected at the end.
@@ -83,7 +83,7 @@ The server applies the same rule independently: it refuses a commit whose in-sto
 
 ### 4.4 Storage
 
-Current inventory only, no history. **(decided)** About 4100 rows, replaced every 5 minutes.
+Current inventory only, no history. **(decided)** About 4100 rows, replaced every 5 minutes. **SUPERSEDED 2026-12-06:** the owner chose hourly inventory history (changes only, 7 days); see 5b.
 
 `inventory_items`: `id`, `base_id`, `snapshot_id`, `item_key` (`name:damage:sha1(tag)`), `name`, `damage`, `tag`, `label`, `size` (bigint: amounts already exceed 141 million), `craftable`.
 `inventory_snapshots`: `id`, `base_id`, `started_at`, `committed_at`, `item_count`, `is_current`.
@@ -168,7 +168,7 @@ Order agreed: split app.py (done, f631be5), then the dashboard, then request/can
 **What the page shows**
 - Crafts in progress.
 - Stuck crafts.
-- Inventory: headline totals (items in stock, fluids in stock, craftables) plus a searchable list.
+- Inventory: headline totals (items in stock, fluids in stock, craftables) plus a searchable list. **SUPERSEDED 2026-12-06 (owner):** headline totals are not useful; show an icon grid, and add favorites later.
 - Inventory over time.
 
 **Highlights**
@@ -305,8 +305,8 @@ Every new table gets `base_id` (default 1). There is one base today and no way t
 
 | Phase | Work | Agents |
 |---|---|---|
-| 0 | Base fixes + write-key rollout (in progress) | backend, reviewer |
-| 1 | Inventory + craftables: Lua reader/uploader, backend endpoints, tables | oc-dev, backend-dev, reviewer |
+| 0 | Base fixes + write-key rollout. **Done** 2026-12-05 (1c88d4c); verified live 2026-12-07 (a POST without the key gets 401). Leftover: unknown craft ids give a 500; the 404 fix is part of the dashboard-backend work (phase 3). | backend, reviewer |
+| 1 | Inventory + craftables: Lua reader/uploader, backend endpoints, tables. **Live** 2026-12-06 (bfafd72; fluids 6d6d76f) | oc-dev, backend-dev, reviewer |
 | 2 | Login + commands: backend, Lua executor with the done-file | backend-dev, oc-dev, reviewer |
 | 3 | Dashboard redesign to the owner's design, against the phase 1–2 API (can start in parallel with mock data once the API shape is agreed) | frontend-dev, reviewer |
 
@@ -317,15 +317,15 @@ Each phase ends with the reviewer's check and an in-game test by the owner befor
 1. ~~Refresh rates?~~ **Decided: yes**, inventory 5 min, craftables 30 min. The owner will watch the Supabase database for problems.
 2. ~~Name the CPUs in-game?~~ **Decided: yes**, see 7.5.
 3. ~~Hosting?~~ **Answered:** API on Render, database on Supabase, dashboard on Vercel. Bearer token, see section 6.
-4. ~~Inventory history?~~ **Decided: none.**
+4. ~~Inventory history?~~ **Decided: none.** **SUPERSEDED 2026-12-06:** hourly, changes only, 7 days (see 5b).
 5. ~~Request amount cap?~~ **Decided:** none for now, configurable, see 7.4.
-6. **Build order:** inventory first, or commands first?
+6. ~~Build order?~~ **Decided 2026-12-05:** inventory first. Then (2026-12-06): app.py split, dashboard, request/cancel later.
 
 ## 12. Risks and unknowns
 
 - Free-tier limits (checked 2026-12-05 from the providers' docs, not from the owner's dashboards):
   - **Render:** a free web service sleeps after 15 minutes with no requests, and each workspace gets 750 free instance hours a month. Using them all up suspends every free service until the next month. The game posts every minute, so the API never sleeps and uses about 744 hours in a 31-day month. That fits, but only if this is the only always-awake free service in the workspace.
-  - **Supabase:** 500 MB per free project, and projects with low activity over 7 days get paused (with a warning email first). The game writes every minute, so pausing shouldn't happen while the base runs. Inventory adds roughly 6700 small rows, replaced every 5 minutes. The 14-day craft history is the bigger unknown: the owner should check the database size on the Supabase dashboard.
+  - **Supabase:** (storage figures here predate the 7-day inventory history and the 2-day sub-item trim; current numbers are in 5b) 500 MB per free project, and projects with low activity over 7 days get paused (with a warning email first). The game writes every minute, so pausing shouldn't happen while the base runs. Inventory adds roughly 6700 small rows, replaced every 5 minutes. The 14-day craft history is the bigger unknown: the owner should check the database size on the Supabase dashboard.
 - Whether renaming a CPU changes its position or anything else is unknown, and no longer matters once cancel uses names.
 - What `cancel()` does to sub-crafts and items in the CPU is undocumented.
 - `request` with `prioritizePower` is undocumented and won't be used.

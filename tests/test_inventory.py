@@ -2,6 +2,16 @@
 
 Uses a throwaway SQLite file and a dummy API key; never touches the real database.
 SQLite differs from Postgres in timezones, FK cascades and string collation (see report notes).
+
+Postgres mode: set TEST_DATABASE_URL to a throwaway local Postgres, e.g. the Docker container from
+docs/testing.md: postgresql+psycopg://postgres:localtest@127.0.0.1:55432/gtnh_test?connect_timeout=5
+The app's tables (crafts, pending_items, active_items, inventory_*) are DROPPED and recreated at the start.
+Guards, all checked before anything is dropped:
+- the URL must be postgresql on localhost / 127.0.0.1 / ::1, with only harmless query parameters
+  (libpq would honour ?host= or ?hostaddr= over the URL's host);
+- PGHOST/PGHOSTADDR/PGSERVICE must not be set (libpq reads them too);
+- once connected, the database must be named gtnh_test and must have no 'auth' schema (every Supabase
+  database has one), which also catches a localhost port tunnelled to a remote server.
 """
 import datetime
 import os
@@ -11,8 +21,47 @@ import tempfile
 # app.py needs Python 3.11's datetime.UTC; patch it for the local 3.8
 datetime.UTC = datetime.timezone.utc
 
-TMP_DIR = tempfile.mkdtemp(prefix="gtnh_test_")
-os.environ["DATABASE_URL"] = "sqlite:///" + os.path.join(TMP_DIR, "test.db").replace("\\", "/")
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+ALLOWED_QUERY_KEYS = {"connect_timeout", "sslmode", "application_name"}
+TEST_DB_NAME = "gtnh_test"
+TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "").strip()
+if TEST_DATABASE_URL:
+    from sqlalchemy.engine import make_url
+    try:
+        _url = make_url(TEST_DATABASE_URL)
+    except Exception:
+        sys.exit("Refusing TEST_DATABASE_URL: not a valid database URL.")
+    #guard in code, not by convention: refuse anything that could reach a database other than a local one
+    _problems = []
+    if not _url.drivername.lower().startswith("postgresql"):
+        _problems.append("not a postgresql URL")
+    if (_url.host or "").lower() not in LOCAL_HOSTS:
+        _problems.append(f"host {_url.host!r} is not local")
+    if _url.database != TEST_DB_NAME:
+        _problems.append(f"database must be {TEST_DB_NAME!r}")
+    _bad_keys = sorted(set(k.lower() for k in _url.query) - ALLOWED_QUERY_KEYS)
+    if _bad_keys:
+        _problems.append(f"query parameters not allowed: {_bad_keys}")
+    _bad_env = [v for v in ("PGHOST", "PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE") if os.environ.get(v)]
+    if _bad_env:
+        _problems.append(f"unset these environment variables first: {_bad_env}")
+    if _problems:
+        sys.exit("Refusing TEST_DATABASE_URL: " + "; ".join(_problems) + ".")
+    #Last guard, on a real connection and BEFORE importing app (whose create_all() would already write):
+    #right name, and not a Supabase database (they all have an 'auth' schema). Catches tunnels to remote servers.
+    import sqlalchemy as _sa
+    _engine = _sa.create_engine(_url)
+    with _engine.connect() as _conn:
+        _name, _auth = _conn.execute(_sa.text("SELECT current_database(), to_regnamespace('auth') IS NOT NULL")).one()
+    _engine.dispose()
+    if _name != TEST_DB_NAME or _auth:
+        sys.exit(f"Refusing TEST_DATABASE_URL: connected database is {_name!r} (auth schema present: {_auth}).")
+    os.environ["DATABASE_URL"] = TEST_DATABASE_URL
+    ON_POSTGRES = True
+else:
+    TMP_DIR = tempfile.mkdtemp(prefix="gtnh_test_")
+    os.environ["DATABASE_URL"] = "sqlite:///" + os.path.join(TMP_DIR, "test.db").replace("\\", "/")
+    ON_POSTGRES = False
 os.environ["UPDATE_API_KEY"] = "dummy-test-key"
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import types  # noqa: E402
@@ -23,6 +72,13 @@ appmod = types.SimpleNamespace(
     app=app_module.app, db=extensions.db,
     Crafts=models.Crafts, InventoryItem=models.InventoryItem, InventorySnapshot=models.InventorySnapshot,
     MAX_NAME_LEN=models.MAX_NAME_LEN, make_item_key=inventory.make_item_key)
+
+if ON_POSTGRES:
+    #start from empty tables: a reused database may hold rows or an older schema from a previous run
+    with appmod.app.app_context():
+        appmod.db.drop_all()
+        appmod.db.create_all()
+print("Database:", "local Postgres" if ON_POSTGRES else "throwaway SQLite")
 
 client = appmod.app.test_client()
 H = {"X-API-Key": "dummy-test-key"}
@@ -491,6 +547,22 @@ with eng.begin() as c:
     c.execute(sa.text("INSERT INTO inventory_items (name) VALUES ('new without kind')"))
     kinds = [row[0] for row in c.execute(sa.text("SELECT kind FROM inventory_items ORDER BY id"))]
 check("ALTER adds kind; existing and kind-less inserts read 'item' (sqlite stand-in for Postgres)", kinds == ["item", "item"], kinds)
+
+# ---------------------------------------------------------------- B0: /api/crafts/<id>
+r = post("/update-crafts", [{"isBusy": True, "finalOutput": {"label": "DetailCraft", "size": 7},
+                             "pendingItems": [{"label": "P1", "size": 3}], "activeItems": [{"label": "A1", "size": 2}]}])
+check("B0 setup: craft posted", r.status_code == 200, r.get_json())
+with appmod.app.app_context():
+    detail_id = appmod.Crafts.query.filter_by(final_label="DetailCraft").order_by(appmod.Crafts.id.desc()).first().id
+r = client.get(f"/api/crafts/{detail_id}")
+check("known craft id -> 200 with its sub-items", r.status_code == 200 and r.get_json() == {
+    "active": [{"label": "A1", "size": 2}], "pending": [{"label": "P1", "size": 3}]}, (r.status_code, r.get_json()))
+for bad_id in [detail_id + 100000, 0, 2**31 - 1, 2**31, 10**20]:
+    r = client.get(f"/api/crafts/{bad_id}")
+    check(f"unknown craft id {bad_id} -> JSON 404", r.status_code == 404 and r.get_json() == {"status": "Error", "message": "Unknown craft id."},
+          (r.status_code, r.get_data()[:80]))
+r = client.get("/api/crafts/abc")
+check("non-numeric craft id -> 404 (route does not match)", r.status_code == 404, r.status_code)
 
 print("\nFAILURES:", failures if failures else "none")
 sys.exit(1 if failures else 0)
