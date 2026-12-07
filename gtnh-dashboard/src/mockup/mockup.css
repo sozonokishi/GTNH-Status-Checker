@@ -1,9 +1,9 @@
 /* Mockup styles, following docs/dashboard-style.md. Our own CSS. */
 
-/* Pixel font role. Nothing is downloaded. To add Monocraft (OFL) later, put the file
-   under src/mockup/fonts/ and uncomment this one rule:
-@font-face { font-family: "Monocraft"; src: url("./fonts/Monocraft.woff2") format("woff2"); font-display: swap; }
-*/
+/* Pixel font: Monocraft v4.2.1 (github.com/IdreesInc/Monocraft), SIL OFL 1.1, see fonts/OFL.txt.
+   Bundled locally (converted from the release TTFs to woff2), never hotlinked. */
+@font-face { font-family: "Monocraft"; src: url("./fonts/Monocraft.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "Monocraft"; src: url("./fonts/Monocraft-Bold.woff2") format("woff2"); font-weight: 700; font-display: swap; }
 :root {
   --bg: #1b1d21;
   --sunken: #141517;
