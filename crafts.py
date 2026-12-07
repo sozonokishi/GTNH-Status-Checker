@@ -11,14 +11,28 @@ crafts_bp = Blueprint("crafts", __name__)
 CUTOFF_TIME = 14 #days
 
 
-#Checks the /update-crafts body before anything is written, so bad input gives a 400 instead of a 500.
+#Checks the /update-crafts body before anything is written.
+#Safeguard (2026-12-07): a malformed body is refused (400), but one busy CPU with a bad value is only SKIPPED,
+#so a single odd craft can't take down the whole feed again (an amount over 2^31 did that for 1.5 hours).
 def check_cpu_list(data):
-    """Returns an error message, or None if the body is fine."""
+    """Returns (error_message, skipped). error_message is set only for a body that can't be read at all;
+    skipped lists {"entry", "reason"} for busy CPUs left out of this post."""
     if not isinstance(data, list):
-        return "Body must be a JSON list of CPU objects."
+        return "Body must be a JSON list of CPU objects.", []
+
+    def storable_text(text):
+        #Postgres refuses NUL in text, and a lone surrogate (e.g. "\ud800") can't be encoded; either would 500 the whole post
+        if "\x00" in text:
+            return False
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        return True
 
     def good_item(entry):
         ok = (isinstance(entry, dict) and isinstance(entry.get("label"), str) and len(entry["label"]) <= 255
+              and storable_text(entry["label"])
               and to_int(entry.get("size")) is not None and abs(to_int(entry["size"])) <= MAX_INT64)
         if ok:
             #store a real int: a float such as 3.0e9 next to big ints in one insert could otherwise be rounded
@@ -32,25 +46,32 @@ def check_cpu_list(data):
         label = entry.get("label")
         return f"label={str(label)[:80]!r} (len {len(label) if isinstance(label, str) else '-'}), size={entry.get('size')!r}"
 
-    for position, cpu in enumerate(data):
-        if not isinstance(cpu, dict):
-            return f"Entry {position} must be an object."
-        #only busy CPUs with a craft are read by the code below, so only those need the full check
-        if cpu.get("isBusy") != True or cpu.get("finalOutput") is None:
-            continue
+    def cpu_problem(cpu):
         if not good_item(cpu["finalOutput"]):
-            return f"Entry {position}: 'finalOutput' needs a string 'label' and an integer 'size' ({describe(cpu['finalOutput'])})."
+            return f"'finalOutput' needs a string 'label' and an integer 'size' ({describe(cpu['finalOutput'])})"
         for key in ("pendingItems", "activeItems"):
             items = cpu.get(key)
             if items == {}:
                 #some Lua JSON libraries write an empty table as {}; the old code accepted it, so keep doing so
                 items = cpu[key] = []
             if not isinstance(items, list):
-                return f"Entry {position}: '{key}' must be a list (got {type(items).__name__})."
+                return f"'{key}' must be a list (got {type(items).__name__})"
             for item in items:
                 if not good_item(item):
-                    return f"Entry {position}: '{key}' must be a list of objects with a string 'label' and an integer 'size' ({describe(item)})."
-    return None
+                    return f"'{key}' must be a list of objects with a string 'label' and an integer 'size' ({describe(item)})"
+        return None
+
+    skipped = []
+    for position, cpu in enumerate(data):
+        if not isinstance(cpu, dict):
+            return f"Entry {position} must be an object.", []
+        #only busy CPUs with a craft are read by the code below, so only those need the full check
+        if cpu.get("isBusy") != True or cpu.get("finalOutput") is None:
+            continue
+        problem = cpu_problem(cpu)
+        if problem:
+            skipped.append({"entry": position, "reason": problem})
+    return None, skipped
 
 #APIs
 @crafts_bp.route("/update-crafts", methods=["POST"])
@@ -59,13 +80,16 @@ def update_crafts():
     data = request.get_json(silent=True)
     if data == {}:
         data = [] #some Lua JSON libraries write an empty table as {}
-    problem = check_cpu_list(data)
+    problem, skipped = check_cpu_list(data)
     if problem:
         #logged because the in-game script can't read a 4xx body (its internet card raises on 4xx), so Render's log is the only place to see why
         current_app.logger.warning("update-crafts refused (400): %s", problem)
         return error_reply(problem, 400)
+    for s in skipped:
+        current_app.logger.warning("update-crafts skipped CPU entry %s: %s", s["entry"], s["reason"])
+    skipped_entries = {s["entry"] for s in skipped}
 
-    cpus = [cpu for cpu in data if cpu.get("isBusy")==True]
+    cpus = [cpu for position, cpu in enumerate(data) if cpu.get("isBusy")==True and position not in skipped_entries]
     time_baseline_on_call = datetime.now(UTC).replace(tzinfo=None)
     one_minute_ago = time_baseline_on_call - timedelta(minutes=1, seconds=10) #buffer 10 seconds
 
@@ -139,7 +163,11 @@ def update_crafts():
 
     db.session.commit()
 
-    return jsonify({"status":"Success", "message":"Received data."})
+    reply = {"status":"Success", "message":"Received data."}
+    if skipped:
+        #still "Success" (the script only looks for that word), plus what was left out and why
+        reply["skipped"] = skipped
+    return jsonify(reply)
 
 
 @crafts_bp.route("/get-crafts", methods=["GET"])

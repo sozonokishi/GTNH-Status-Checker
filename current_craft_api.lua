@@ -47,6 +47,40 @@ local function sendPayload(payload, url)
     return body
 end
 
+--Amounts above this are sent as this. Without a cap, a huge amount (a long near 2^63) is written by the JSON
+--library in rounded form, e.g. 9.2233720368548e+18, which is above the server's 2^63-1 limit and was refused.
+--Note the library already rounds every amount from about 1e14 up to 14 significant digits (2^53 itself goes out
+--as 9.007199254741e+15); that's fine, because the rounded value is still a whole number well below 2^63-1.
+--The base's biggest fluid is 4503599627370495 mB (2^52 - 1, an "infinite" cell; checked in-game 2026-12-06).
+local MAX_AMOUNT = 9007199254740992
+
+--Returns a sendable amount, or nil for one that can't be right (negative, not a number).
+local function cleanAmount(value)
+    if type(value) ~= "number" or value ~= value or value < 0 then return nil end
+    return math.min(math.floor(value), MAX_AMOUNT)
+end
+
+--Craft amounts (safeguard 2026-12-07: one craft over 2^31 blocked every craft post for 1.5 hours).
+--Same cap as inventory, in both directions: a negative amount is kept (the server stores it, and dropping it
+--would hide the craft), clamped at -MAX_AMOUNT so -inf can't reach the encoder. Only something that isn't a
+--number at all (NaN, a string) is sent as missing; the server then skips just that CPU and logs why.
+--Roll out the SERVER first (commit after 1e90d85): the older server refuses a missing amount for the whole post.
+local function cleanCraftAmount(value)
+    if type(value) ~= "number" or value ~= value then return nil end
+    if value < 0 then return math.max(math.ceil(value), -MAX_AMOUNT) end
+    return cleanAmount(value)
+end
+
+local function capSizes(stacks)
+    if type(stacks) ~= "table" then return stacks end
+    for _, stack in pairs(stacks) do
+        if type(stack) == "table" then
+            stack.size = cleanCraftAmount(stack.size)
+        end
+    end
+    return stacks
+end
+
 --Setting up the function
 local function getCpuCrafts()
     local cpus = component.me_interface.getCpus()
@@ -55,10 +89,13 @@ local function getCpuCrafts()
         --idle CPUs are skipped: each cpu method costs about 0.05 s and the server ignores idle entries
         if cpu.busy == true then
             --getting all the relevant data
-            local activeItems = cpu.cpu.activeItems()
+            local activeItems = capSizes(cpu.cpu.activeItems())
             local finalOutput = cpu.cpu.finalOutput()
+            if type(finalOutput) == "table" then
+                finalOutput.size = cleanCraftAmount(finalOutput.size)
+            end
             local isBusy = cpu.cpu.isBusy()
-            local pendingItems = cpu.cpu.pendingItems()
+            local pendingItems = capSizes(cpu.cpu.pendingItems())
 
             table.insert(data,
                 {
@@ -109,18 +146,6 @@ local function base64(data)
             .. (c and B64:sub(c4 + 1, c4 + 1) or "=")
     end
     return table.concat(out)
-end
-
---Amounts above this are sent as this. JSON libraries may write bigger numbers in a rounded form
---(e.g. 9.2233720368548e+18) that the server refuses, which would block every upload. 2^53 is the largest
---whole number every encoder still writes as a whole number. The base's biggest fluid is 4503599627370495 mB
---(2^52 - 1, an "infinite" cell; checked in-game 2026-12-06), which stays under it.
-local MAX_AMOUNT = 9007199254740992
-
---Returns a sendable amount, or nil for one that can't be right (negative, not a number).
-local function cleanAmount(value)
-    if type(value) ~= "number" or value ~= value or value < 0 then return nil end
-    return math.min(math.floor(value), MAX_AMOUNT)
 end
 
 --Reads the network (items, then fluids) and keeps only entries in stock or craftable, slimmed down.

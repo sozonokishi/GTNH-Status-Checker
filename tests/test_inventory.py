@@ -455,8 +455,10 @@ H_JSON = {**H, "Content-Type": "application/json"}
 for label, raw in [("null", "null"), ("object", '{"a":1}'), ("string", '"x"'), ("number", "5"), ("malformed", "{bad"), ("empty body", "")]:
     r = client.post("/update-crafts", data=raw, headers=H_JSON)
     check(f"/update-crafts {label} body -> JSON 400", r.status_code == 400 and r.get_json()["status"] == "Error", (r.status_code, r.get_data()[:60]))
-for label, body in [("entry not object", [5]),
-                    ("finalOutput string", [{**cpu_ok, "finalOutput": "x"}]),
+r = post("/update-crafts", [5])
+check("/update-crafts entry not an object -> 400 (body unreadable as CPUs)", r.status_code == 400 and r.get_json()["status"] == "Error", (r.status_code, r.get_data()[:60]))
+# Safeguard (2026-12-07): one busy CPU with a bad value is skipped, not the whole post refused
+for label, body in [("finalOutput string", [{**cpu_ok, "finalOutput": "x"}]),
                     ("finalOutput no size", [{**cpu_ok, "finalOutput": {"label": "Z"}}]),
                     ("pendingItems null", [{**cpu_ok, "pendingItems": None}]),
                     ("activeItems missing", [{k: v for k, v in cpu_ok.items() if k != "activeItems"}]),
@@ -465,11 +467,42 @@ for label, body in [("entry not object", [5]),
                     ("size beyond int64", [{**cpu_ok, "finalOutput": {"label": "Z", "size": 2**63}}]),
                     ("sub-item size beyond int64", [{**cpu_ok, "pendingItems": [{"label": "a", "size": -2**63 - 1}]}])]:
     r = post("/update-crafts", body)
-    check(f"/update-crafts {label} -> 400", r.status_code == 400 and r.get_json()["status"] == "Error", (r.status_code, r.get_data()[:60]))
+    j = r.get_json() or {}
+    check(f"/update-crafts {label} -> 200 Success with that CPU skipped", r.status_code == 200 and j.get("status") == "Success"
+          and [s_["entry"] for s_ in j.get("skipped", [])] == [0] and j["skipped"][0]["reason"], (r.status_code, j))
 with appmod.app.app_context():
-    check("rejected /update-crafts bodies wrote nothing", appmod.Crafts.query.filter_by(final_label="Z").count() == 0)
+    check("skipped CPUs wrote nothing", appmod.Crafts.query.filter_by(final_label="Z").count() == 0)
+# a bad CPU next to good ones: the good ones are still saved (this is what the outage needed)
+mixed = [{"isBusy": True, "finalOutput": {"label": "Good A", "size": 5}, "pendingItems": [{"label": "pa", "size": 1}], "activeItems": []},
+         {"isBusy": True, "finalOutput": {"label": "Z", "size": 2**64}, "pendingItems": [], "activeItems": []},
+         {"isBusy": False},
+         {"isBusy": True, "finalOutput": {"label": "Good B", "size": 7}, "pendingItems": [], "activeItems": [{"label": "ab", "size": "x"}]},
+         {"isBusy": True, "finalOutput": {"label": "Good C", "size": 9}, "pendingItems": [], "activeItems": []}]
+r = post("/update-crafts", mixed)
+j = r.get_json()
+check("mixed post: Success, skipped entries 1 and 3 (positions in the posted list)", r.status_code == 200 and j["status"] == "Success"
+      and [s_["entry"] for s_ in j["skipped"]] == [1, 3], j)
+with appmod.app.app_context():
+    saved = {c.final_label for c in appmod.Crafts.query.filter(appmod.Crafts.final_label.in_(["Good A", "Good B", "Good C", "Z"])).all()}
+    ga = appmod.Crafts.query.filter_by(final_label="Good A").order_by(appmod.Crafts.id.desc()).first()
+    ga_pending = [(p_.pending_label, p_.pending_size) for p_ in ga.pending] if ga else None
+check("mixed post: good CPUs saved, bad ones not", saved == {"Good A", "Good C"}, saved)
+check("mixed post: saved CPU keeps its sub-items", ga_pending == [("pa", 1)], ga_pending)
+# labels the database can't store (NUL: Postgres refuses it; a lone surrogate can't be encoded) must skip that CPU,
+# not 500 the whole post and lose the good CPU next to it
+for what, bad_label in [("NUL", "a\x00b"), ("lone surrogate", "a\ud800b")]:
+    good = {"isBusy": True, "finalOutput": {"label": f"Next to {what}", "size": 1}, "pendingItems": [], "activeItems": []}
+    for place, bad in [("finalOutput", {"isBusy": True, "finalOutput": {"label": bad_label, "size": 1}, "pendingItems": [], "activeItems": []}),
+                       ("sub-item", {"isBusy": True, "finalOutput": {"label": "Z", "size": 1}, "pendingItems": [{"label": bad_label, "size": 1}], "activeItems": []})]:
+        r = post("/update-crafts", [good, bad])
+        j = r.get_json() or {}
+        check(f"{what} label in {place} -> CPU skipped, post Success", r.status_code == 200 and [s_["entry"] for s_ in j.get("skipped", [])] == [1],
+              (r.status_code, r.get_data()[:100]))
+with appmod.app.app_context():
+    n_next = appmod.Crafts.query.filter(appmod.Crafts.final_label.in_(["Next to NUL", "Next to lone surrogate"])).count()
+check("good CPUs next to bad labels were saved (4 posts)", n_next == 4, n_next)
 r = post("/update-crafts", [cpu_ok])
-check("valid /update-crafts body unchanged -> 200 Success", r.status_code == 200 and r.get_json() == {"status": "Success", "message": "Received data."}, r.get_json())
+check("valid /update-crafts body unchanged (no 'skipped' key) -> 200 Success",r.status_code == 200 and r.get_json() == {"status": "Success", "message": "Received data."}, r.get_json())
 with appmod.app.app_context():
     row = appmod.Crafts.query.filter_by(final_label="Z").one()
     check("valid body stored as before", row.remaining_size == 3 and len(row.pending) == 1 and len(row.active) == 1)
@@ -487,7 +520,7 @@ with appmod.app.app_context():
     after = appmod.Crafts.query.filter_by(final_label="EmptyObj").count()
 check("busy CPU with pendingItems/activeItems as {} -> 200 and craft saved", r.status_code == 200 and after == before + 1, (r.get_json(), before, after))
 r = post("/update-crafts", [{"isBusy": True, "finalOutput": {"label": "EmptyObj", "size": 3}, "pendingItems": {"a": 1}, "activeItems": []}])
-check("non-empty object for pendingItems still -> 400", r.status_code == 400, r.status_code)
+check("non-empty object for pendingItems -> CPU skipped", r.status_code == 200 and [s_["entry"] for s_ in r.get_json().get("skipped", [])] == [0], r.get_json())
 
 # ---------------------------------------------------------------- 413 on oversized body
 r = client.post("/inventory/chunk", data=b"x" * (2 * 1024 * 1024 + 10), headers={**H, "Content-Type": "application/json"})
@@ -599,12 +632,12 @@ if ON_POSTGRES:
             "WHERE table_schema = 'public' AND column_name IN ('remaining_size','pending_size','active_size')")).all())
     check("Postgres craft amount columns are bigint", set(types_.values()) == {"bigint"} and len(types_) == 3, types_)
 
-#a refused post says what was wrong (and logs it), since the in-game script can't read the reply body
+#a skipped CPU says what was wrong (and is logged), so the reason is visible without the in-game screen
 r = post("/update-crafts", [{"isBusy": True, "finalOutput": {"label": "Too Big", "size": 2**63}, "pendingItems": [], "activeItems": []}])
-msg = (r.get_json() or {}).get("message", "")
-check("refusal message names the label and size", r.status_code == 400 and "'Too Big'" in msg and str(2**63) in msg, msg)
+reason = ((r.get_json() or {}).get("skipped") or [{}])[0].get("reason", "")
+check("skip reason names the label and size", r.status_code == 200 and "'Too Big'" in reason and str(2**63) in reason, r.get_json())
 r = post("/update-crafts", [{"isBusy": True, "finalOutput": {"label": "Ok", "size": 1}, "pendingItems": None, "activeItems": []}])
-check("refusal message for a non-list sub-item field names the type", r.status_code == 400 and "NoneType" in r.get_json()["message"], r.get_json())
+check("skip reason for a non-list sub-item field names the type", r.status_code == 200 and "NoneType" in r.get_json()["skipped"][0]["reason"], r.get_json())
 
 print("\nFAILURES:", failures if failures else "none")
 sys.exit(1 if failures else 0)
