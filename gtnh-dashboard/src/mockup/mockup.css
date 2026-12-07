@@ -112,11 +112,24 @@ ul { list-style: none; }
 .chip.stale i { background: var(--bad); }
 .chip.stale { border-color: var(--bad); color: #fde2e2; }
 /* chip tooltip: shows on hover and on keyboard focus, below the chip, right-aligned (chips sit at the right) */
-.chip { position: relative; cursor: default; }
-.chip-tip { display: none; position: absolute; z-index: 40; top: calc(100% + 6px); right: -1px; width: max-content; max-width: 260px; flex-direction: column; gap: 3px; padding: 7px 10px; background: var(--bg, #1b1c20); border: 1px solid var(--line); box-shadow: 0 4px 14px rgb(0 0 0 / 0.45); font-size: 12px; line-height: 1.35; color: var(--text); text-align: left; white-space: normal; }
-.chip-tip .muted { color: var(--muted); }
+.chip { cursor: default; }
+/* Shared tooltip (Tip.tsx): hover, keyboard focus or tap opens it; Esc closes it.
+   It resets the font, so it reads the same inside a pixel-font uppercase heading. */
+.has-tip { position: relative; }
+.tip-box { display: none; position: absolute; z-index: 40; top: calc(100% + 6px); left: -1px; width: max-content; max-width: 280px; flex-direction: column; gap: 3px; padding: 7px 10px; background: var(--bg, #1b1c20); border: 1px solid var(--line); box-shadow: 0 4px 14px rgb(0 0 0 / 0.45); font: 400 12px/1.35 var(--font-ui); text-transform: none; letter-spacing: 0; color: var(--text); text-align: left; white-space: normal; }
+.tip-box.end { left: auto; right: -1px; }
+.tip-box b { font-weight: 600; }
+.tip-box .muted { color: var(--muted); }
 /* :focus (not just :focus-visible) so a tap on a phone opens it too */
-.chip:hover .chip-tip, .chip:focus .chip-tip { display: flex; }
+.has-tip:hover > .tip-box, .has-tip:focus > .tip-box { display: flex; }
+.has-tip.tip-closed > .tip-box { display: none; }
+/* the (i) after a heading */
+/* Sized from the heading's font, and lowered so its middle lines up with the middle of the
+   capital letters (headings are all caps; caps are ~0.68em tall, so their middle is ~0.34em up). */
+.info { display: inline-block; width: 0.95em; height: 0.95em; vertical-align: -0.14em; margin-left: 0.5em; color: var(--muted); cursor: help; }
+.info svg { display: block; width: 100%; height: 100%; }
+.info:hover, .info:focus { color: var(--accent); }
+.info:focus-visible { outline-offset: 2px; }
 .alert { background: #2d1a1a; border: 1px solid var(--bad); border-left-width: 3px; padding: 10px 14px; margin-top: 10px; }
 
 /* panels */
@@ -145,6 +158,26 @@ ul { list-style: none; }
 .sub { color: var(--muted); font-size: 12px; margin: 2px 0 8px; }
 .sub2 { color: var(--muted); font-size: 12px; }
 .hl li { border-top: 1px solid var(--hair); }
+/* "Top 5 + Show all" mode: the button under a card with more than 5 rows */
+.show-all { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; padding: 7px 0 2px; border: 0; border-top: 1px solid var(--hair); background: transparent; color: var(--muted); font-size: 12px; cursor: pointer; }
+.show-all:hover { color: var(--text); }
+.show-all .chev { margin: 0 0 3px; transform: rotate(45deg); }
+.show-all .chev.open { margin: 3px 0 0; transform: rotate(-135deg); }
+/* After "Show all": every row, in a scroll area about 10 rows tall (rows are ~51px). A soft shadow
+   at the top/bottom edge appears only when there is more to scroll that way: the solid covers
+   move with the content, the shadows stay put. */
+.hl > ul.expanded {
+  max-height: min(512px, 70vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+  background:
+    linear-gradient(var(--surface) 30%, transparent) top / 100% 36px no-repeat local,
+    linear-gradient(transparent, var(--surface) 70%) bottom / 100% 36px no-repeat local,
+    linear-gradient(rgb(0 0 0 / 0.55), transparent) top / 100% 12px no-repeat scroll,
+    linear-gradient(transparent, rgb(0 0 0 / 0.55)) bottom / 100% 12px no-repeat scroll;
+}
 .hl-row { display: flex; align-items: center; gap: 10px; width: 100%; padding: 7px 0; text-align: left; background: transparent; border: 0; }
 button.hl-row:hover { background: rgba(255, 255, 255, 0.04); }
 .hl-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
@@ -155,7 +188,9 @@ button.hl-row:hover { background: rgba(255, 255, 255, 0.04); }
 .all-clear h2 { font-family: var(--font-pixel); font-size: 16px; text-transform: uppercase; letter-spacing: 2px; color: var(--good); }
 .all-clear p { color: var(--muted); }
 .tick { font-size: 28px; color: var(--good); }
-.hl-row.edge { padding: 7px 10px; }
+.hl-row.boxed { padding: 7px 10px; }
+.hl li.open > .hl-row { background: var(--raised); }
+.hl li.open > .detail { border-bottom: 0; }
 
 /* favorites placeholder */
 .fav { border-style: dashed; border-color: var(--line); background: transparent; }
@@ -262,8 +297,8 @@ button.slot:hover { box-shadow: inset 0 0 0 1px var(--accent); }
   .page { padding: 0 10px 40px; }
   .highlights { grid-template-columns: 1fr; }
   .top h1 { font-size: 15px; }
-  /* chips wrap to the left on phones: open the tooltip to the right instead */
-  .chip-tip { right: auto; left: -1px; max-width: calc(100vw - 40px); }
+  /* phones: keep tooltips narrower than the screen (Tip.tsx picks the side that fits) */
+  .tip-box { max-width: calc(100vw - 40px); }
   .crow { grid-template-columns: auto minmax(0, 1fr) 14px; }
   .crow .cstate { grid-column: 2; grid-row: 2; }
   .crow .chev { grid-column: 3; grid-row: 1 / span 2; }

@@ -18,7 +18,7 @@ import type {
   TotalsPoint,
 } from './types'
 
-export type Scenario = 'busy' | 'quiet' | 'idle' | 'stale'
+export type Scenario = 'busy' | 'heavy' | 'quiet' | 'idle' | 'stale'
 
 const HOUR = 3600_000
 const MIN = 60_000
@@ -206,12 +206,54 @@ function busyDrops(now: number, rows: InventoryRow[]): Drop[] {
   return drops
 }
 
+// "Very busy" sample: lots of everything, to see how the cards cope with long lists.
+// Names come from the base inventory (so they get real icons); fixed seeds keep it the same on every load.
+function heavySample(now: number, rows: InventoryRow[]) {
+  const r = rng(4242)
+  const pool = rows.filter((x) => x.kind === 'item' && x.size > 0)
+  const used = new Set<string>()
+  const pickRow = () => {
+    //prefer names not used yet; a small sample (no live copy) may run out, then repeats are fine
+    for (let tries = 0; ; tries++) {
+      const x = pool[Math.floor(r() * pool.length)]
+      if (!used.has(x.label) || tries > 200) {
+        used.add(x.label)
+        return x
+      }
+    }
+  }
+  const crafts: CraftRow[] = []
+  // 30 stuck (5..120 min) and 8 running or paused below the threshold
+  for (let i = 0; i < 38; i++) {
+    const stuck = i < 30 ? 5 + Math.floor(Math.pow(r(), 2) * 116) : Math.floor(r() * 5)
+    crafts.push({ craft_id: 500 + i, output_label: pickRow().label, remaining_size: Math.max(1, Math.round(Math.pow(10, r() * 7))), stuck_count: stuck })
+  }
+  const completed = Array.from({ length: 12 }, (_, i) => ({
+    output_label: pickRow().label,
+    last_remaining_size: Math.round(Math.pow(10, r() * 5)),
+    completed_at: iso(now - (2 + i * 4.8) * MIN),
+  }))
+  const drops: Drop[] = Array.from({ length: 15 }, () => {
+    const x = pickRow()
+    const pct = -(25 + Math.round(r() * 700) / 10) // -25% .. -95%
+    const before = Math.round(x.size / (1 + pct / 100))
+    return {
+      item_key: x.item_key, label: x.label, kind: x.kind, before, after: x.size,
+      pct_change: pct, before_at: iso(now - 2 * HOUR), after_at: iso(now - 6 * MIN),
+    }
+  }).sort((a, b) => a.pct_change - b.pct_change)
+  return { crafts, completed, drops }
+}
+
 export function buildServer(scenario: Scenario, now: number): MockServer {
   const rows = baseInventory()
   const busy = scenario === 'busy' || scenario === 'stale'
-  const crafts = busy ? CRAFTS_BUSY : scenario === 'quiet' ? CRAFTS_QUIET : []
-  const drops = busy ? busyDrops(now, rows) : []
-  const completed = busy
+  const heavy = scenario === 'heavy' ? heavySample(now, rows) : null
+  const crafts = heavy ? heavy.crafts : busy ? CRAFTS_BUSY : scenario === 'quiet' ? CRAFTS_QUIET : []
+  const drops = heavy ? heavy.drops : busy ? busyDrops(now, rows) : []
+  const completed = heavy
+    ? heavy.completed
+    : busy
     ? [
         { output_label: 'Gold Nanites', last_remaining_size: 64, completed_at: iso(now - 24 * MIN) },
         { output_label: 'Raw Starlight Catalyst', last_remaining_size: 8, completed_at: iso(now - 47 * MIN) },

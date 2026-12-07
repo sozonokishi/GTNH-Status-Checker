@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import LineChart from './Chart'
 import { ago, amount, compact, exact, stuckColor } from './format'
 import { buildServer, craftDetail, itemHistory, queryInventory } from './mockData'
@@ -7,9 +7,11 @@ import Slot from './Slot'
 import type { CraftRow, Kind, SubItem } from './types'
 import { McText, plain } from './mcText'
 import Icon from './StatusIcon'
+import { InfoTip, Tip } from './Tip'
 
 const SCENARIOS: { id: Scenario; label: string }[] = [
   { id: 'busy', label: 'Busy' },
+  { id: 'heavy', label: 'Very busy' },
   { id: 'quiet', label: 'Quiet' },
   { id: 'idle', label: 'Nothing crafting' },
   { id: 'stale', label: 'Feed stopped' },
@@ -92,7 +94,7 @@ export default function Dashboard() {
             const meta =
               p.id === 'crafts' ? (
                 <>
-                  {running} running
+                  {running} {running === 1 ? 'craft' : 'crafts'}
                   {stuckCount > 0 && <> · <b className="warn">{stuckCount} stuck</b></>}
                 </>
               ) : p.id === 'inventory' && drops > 0 ? (
@@ -176,7 +178,6 @@ export default function Dashboard() {
 // Hover or keyboard focus shows a small tooltip: when the last update came, what the state
 // means, and how often updates are expected.
 function FreshChip({ what, ageMs, everyMs, staleMs, every, stale }: { what: string; ageMs: number; everyMs: number; staleMs: number; every: string; stale: string }) {
-  const tipId = useId()
   const state = ageMs > staleMs ? 'stale' : ageMs > 2 * everyMs ? 'late' : 'live'
   const word = state === 'live' ? 'Live' : state === 'late' ? 'Late' : 'Stale'
   const last = new Date(Date.now() - ageMs)
@@ -190,15 +191,20 @@ function FreshChip({ what, ageMs, everyMs, staleMs, every, stale }: { what: stri
     : state === 'late' ? 'The last update is later than usual.'
     : `No update for over ${stale}. What you see may be out of date; the in-game script may have stopped.`
   return (
-    <span className={'chip ' + state} tabIndex={0} aria-describedby={tipId}>
+    <Tip
+      className={'chip ' + state}
+      align="end"
+      tip={
+        <>
+          <b>Last update {at}</b>
+          <span>{meaning}</span>
+          <span className="muted">Expected about every {every} · stale after {stale}</span>
+        </>
+      }
+    >
       <i aria-hidden />
       <b>{what}</b> {word} · {ago(ageMs)}
-      <span className="chip-tip" role="tooltip" id={tipId}>
-        <b>Last update {at}</b>
-        <span>{meaning}</span>
-        <span className="muted">Expected about every {every} · stale after {stale}</span>
-      </span>
-    </span>
+    </Tip>
   )
 }
 
@@ -241,6 +247,20 @@ function FeedBanner({ show, feedKey, age }: { show: boolean; feedKey: string | n
 
 // ------------------------------------------------------------- highlights
 
+// Long lists: the top 5 by default; "Show all" opens every row in a scroll area about 10 rows tall.
+const TOP_N = 5
+
+// "Show all 30" / "Show fewer" under a card that has more than TOP_N rows.
+function ShowAll({ total, open, onToggle }: { total: number; open: boolean; onToggle: () => void }) {
+  if (total <= TOP_N) return null
+  return (
+    <button className="show-all" aria-expanded={open} onClick={onToggle}>
+      {open ? 'Show fewer' : `Show all ${total}`}
+      <span className={'chev' + (open ? ' open' : '')} aria-hidden />
+    </button>
+  )
+}
+
 function Highlights({
   server,
   now,
@@ -252,9 +272,16 @@ function Highlights({
   stale: boolean
   onItem: (key: string) => void
 }) {
+  //worst / newest first, so the top 5 are the ones that matter most
   const stuck = server.crafts.data.filter((c) => c.stuck_count >= server.stuckThreshold).sort((a, b) => b.stuck_count - a.stuck_count)
-  const done = server.completed.data
-  const drops = server.drops.data
+  const done = [...server.completed.data].sort((a, b) => Date.parse(b.completed_at) - Date.parse(a.completed_at))
+  const drops = [...server.drops.data].sort((a, b) => a.pct_change - b.pct_change)
+  //which cards are showing all rows
+  const [all, setAll] = useState<Record<string, boolean>>({})
+  const toggle = (k: string) => setAll((x) => ({ ...x, [k]: !x[k] }))
+  const shown = <T,>(k: string, list: T[]) => (all[k] ? list : list.slice(0, TOP_N))
+  const listCls = (k: string) => (all[k] ? 'expanded' : undefined)
+  const more = (k: string, total: number) => <ShowAll total={total} open={!!all[k]} onToggle={() => toggle(k)} />
   const clear = stuck.length + done.length + drops.length === 0
 
   if (clear) {
@@ -282,6 +309,7 @@ function Highlights({
         <div className="panel hl stuck">
           <h2>
             <Icon name="warn" /> Stuck <span className="count">{stuck.length}</span>
+            <InfoTip>No progress for {server.stuckThreshold}+ minutes. Click a craft to see what it's waiting on.</InfoTip>
             {/* only while the craft feed is silent: this list is from the last report, not now */}
             {stale && (
               <span className="tag stale" title="The craft feed stopped reporting. This list is from the last report and may not be current.">
@@ -289,12 +317,12 @@ function Highlights({
               </span>
             )}
           </h2>
-          <p className="sub">No progress for {server.stuckThreshold}+ minutes</p>
-          <ul>
-            {stuck.map((c) => (
+          <ul className={listCls('stuck')}>
+            {shown('stuck', stuck).map((c) => (
               <StuckItem key={c.craft_id} craft={c} />
             ))}
           </ul>
+          {more('stuck', stuck.length)}
         </div>
       )}
 
@@ -302,10 +330,10 @@ function Highlights({
         <div className="panel hl done">
           <h2>
             <Icon name="stop" /> Ended in the last hour <span className="count">{done.length}</span>
+            <InfoTip>Finished or cancelled - the game can't tell which.</InfoTip>
           </h2>
-          <p className="sub">Finished or cancelled - the game can't tell which</p>
-          <ul>
-            {done.map((c) => (
+          <ul className={listCls('done')}>
+            {shown('done', done).map((c) => (
               <li key={c.output_label + c.completed_at} className="hl-row">
                 <Slot itemKey={labelKey(c.output_label)} label={c.output_label} size={c.last_remaining_size} px={32} note="Still to make when last seen" />
                 <div className="hl-text">
@@ -319,6 +347,7 @@ function Highlights({
               </li>
             ))}
           </ul>
+          {more('done', done.length)}
         </div>
       )}
 
@@ -326,10 +355,10 @@ function Highlights({
         <div className="panel hl drops">
           <h2>
             <Icon name="down" /> Inventory drops <span className="count">{drops.length}</span>
+            <InfoTip>Fell {Math.round(server.drops.ratio * 100)}% or more within about an hour. Click one for its history.</InfoTip>
           </h2>
-          <p className="sub">Fell {Math.round(server.drops.ratio * 100)}% or more within about an hour. Click one for its history.</p>
-          <ul>
-            {drops.map((d) => {
+          <ul className={listCls('drops')}>
+            {shown('drops', drops).map((d) => {
               const row = server.inventoryRows.find((r) => r.item_key === d.item_key)
               return (
                 <li key={d.item_key}>
@@ -353,6 +382,7 @@ function Highlights({
               )
             })}
           </ul>
+          {more('drops', drops.length)}
         </div>
       )}
     </section>
@@ -384,12 +414,12 @@ function CraftStatus({ minutes, threshold }: { minutes: number; threshold: numbe
 function StuckItem({ craft: c }: { craft: CraftRow }) {
   const [open, setOpen] = useState(false)
   const detail = open ? craftDetail(c.craft_id) : null
-  //same look as the Crafts page: a status-colour edge on the row and on its open detail,
-  //and the detail on a darker background so several open crafts stay easy to tell apart
-  const edge = { boxShadow: `inset 3px 0 0 0 ${statusColor(c.stuck_count, STUCK_THRESHOLD)}` }
+  //No colour bar per row here: the card already has one, and two bars side by side are hard to read.
+  //The status text carries the colour; an open craft gets a lighter row over a darker item list,
+  //so several open crafts stay easy to tell apart.
   return (
-    <li>
-      <button className="hl-row edge" style={edge} onClick={() => setOpen(!open)} aria-expanded={open}>
+    <li className={open ? 'open' : undefined}>
+      <button className="hl-row boxed" onClick={() => setOpen(!open)} aria-expanded={open}>
         <Slot itemKey={labelKey(c.output_label)} label={c.output_label} size={c.remaining_size} px={32} note="Remaining" />
         <div className="hl-text">
           <span className="name" title={plain(c.output_label)}>
@@ -401,12 +431,9 @@ function StuckItem({ craft: c }: { craft: CraftRow }) {
         <span className={'chev' + (open ? ' open' : '')} aria-hidden />
       </button>
       {detail && (
-        <div className="detail" style={edge}>
+        <div className="detail">
           {detail.pending.length > 0 && <SubList title="Pending items" items={detail.pending} />}
           {detail.active.length > 0 && <SubList title="Active items" items={detail.active} />}
-          {detail.pending.concat(detail.active).some((x) => x.unchanged) && (
-            <p className="note">Unchanged = the amount did not move during the stuck period. Likely the culprit.</p>
-          )}
         </div>
       )}
     </li>
@@ -478,7 +505,11 @@ function SubList({ title, items }: { title: string; items: SubItem[] }) {
           <span className="name" title={plain(s.label)}>
             <McText text={s.label} />
           </span>
-          {s.unchanged && <i className="tag warn">unchanged</i>}
+          {s.unchanged && (
+            <Tip tip="The amount did not move during the stuck period. Likely the culprit.">
+              <i className="tag warn">unchanged</i>
+            </Tip>
+          )}
         </div>
       ))}
     </div>
@@ -552,7 +583,13 @@ function Inventory({
 
   return (
     <section className="panel">
-      <h2 className="ptitle">Inventory</h2>
+      <h2 className="ptitle">
+        Inventory
+        <InfoTip>
+          Hover a slot (long-press on a phone) for the exact amount; click it to open its 7-day history. Fluids are in mB. Sorting by
+          amount lists items first, then fluids, because a count and a volume can't be compared.
+        </InfoTip>
+      </h2>
       <p className="strip">
         <span>{t.items_in_stock.toLocaleString('en-US')} items</span>
         <span>{t.fluids_in_stock.toLocaleString('en-US')} fluids</span>
@@ -636,10 +673,6 @@ function Inventory({
           Next
         </button>
       </div>
-      <p className="note">
-        Hover a slot (long-press on a phone) for the exact amount; click it to open its 7-day history. Fluids are in mB. Sorting by
-        amount lists items first, then fluids, because a count and a volume can't be compared.
-      </p>
     </section>
   )
 }
@@ -732,6 +765,9 @@ function ItemHistory({ server, base, selected, onClose }: { server: MockServer; 
             </b>
           </span>
         )}
+        <span>
+          Hourly history <InfoTip>One point per hour, changes only, kept 7 days.</InfoTip>
+        </span>
       </div>
       <LineChart
         label={`${plain(item.label)} over 7 days`}
@@ -743,7 +779,6 @@ function ItemHistory({ server, base, selected, onClose }: { server: MockServer; 
         points={pts}
         height={200}
       />
-      <p className="note">History is hourly: one point per hour, changes only, kept 7 days.</p>
     </div>
   )
 }
