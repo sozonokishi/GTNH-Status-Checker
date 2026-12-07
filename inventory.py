@@ -1,11 +1,13 @@
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request, jsonify, current_app
 from sqlalchemy import func, delete, insert
+from sqlalchemy.orm import aliased
 import hashlib
-from datetime import UTC
+from datetime import UTC, timedelta
 from time import perf_counter
 
 from extensions import db
-from models import InventorySnapshot, InventoryItem, DEFAULT_BASE_ID, MAX_NAME_LEN
+from models import (InventorySnapshot, InventoryItem, InventoryHistory, InventoryLastKnown, InventoryTotalsHistory,
+                    DEFAULT_BASE_ID, MAX_NAME_LEN)
 from common import require_write_key, error_reply, to_int, to_small_id, boolean_mapper, utc_now_naive, read_json_object, int_arg
 
 inventory_bp = Blueprint("inventory", __name__)
@@ -19,6 +21,8 @@ MAX_PAGE_SIZE = 200
 
 
 ITEM_KINDS = ("item", "fluid")
+HISTORY_DAYS = 7 #design-v2 5b: hourly, changes only, kept 7 days
+HISTORY_MIN_RATIO = 0.9 #a commit whose in-stock count fell over 10% since the last one is not used as the hour's point
 
 
 def make_item_key(name, damage, tag, kind="item"):
@@ -142,6 +146,82 @@ def inventory_chunk():
                     "server_ms": round((perf_counter() - started) * 1000)})
 
 
+def hour_of(t):
+    return t.replace(minute=0, second=0, microsecond=0)
+
+
+def iso_utc(t):
+    return t.replace(tzinfo=UTC).isoformat()
+
+
+def record_history(snapshot_id, now):
+    """Inventory history (B3, design-v2 5b). Runs inside the commit transaction, but only on the first commit of a new
+    UTC hour (uploads come every ~5 minutes). Writes a history row for every key whose amount differs from its last
+    known one (a key never seen counts as 0, so craftable-only entries at 0 add nothing), a 0 for keys that vanished,
+    and one totals row. Returns True if it wrote this hour's point."""
+    last_totals = InventoryTotalsHistory.query.filter_by(base_id=DEFAULT_BASE_ID)\
+        .order_by(InventoryTotalsHistory.t.desc()).first()
+    if last_totals is not None and hour_of(last_totals.t) >= hour_of(now):
+        return False
+
+    current, meta, craftable_keys = {}, {}, set()
+    rows = db.session.query(InventoryItem.item_key, InventoryItem.label, InventoryItem.kind, InventoryItem.size,
+                            InventoryItem.craftable).filter(InventoryItem.snapshot_id == snapshot_id)
+    for key, label, kind, size, craftable in rows:
+        current[key] = min(current.get(key, 0) + size, 2**63 - 1) #the same key twice in one snapshot is summed (capped to BIGINT)
+        meta[key] = (label, kind)
+        if craftable:
+            craftable_keys.add(key)
+
+    last = {row.item_key: row for row in InventoryLastKnown.query.filter_by(base_id=DEFAULT_BASE_ID)}
+    new_points = []
+    for key, size in current.items():
+        row = last.get(key)
+        label, kind = meta[key]
+        if row is None:
+            if size != 0:
+                new_points.append({"base_id": DEFAULT_BASE_ID, "item_key": key, "t": now, "size": size})
+                db.session.add(InventoryLastKnown(base_id=DEFAULT_BASE_ID, item_key=key, label=label, kind=kind, size=size, t=now))
+            continue
+        if size != row.size:
+            new_points.append({"base_id": DEFAULT_BASE_ID, "item_key": key, "t": now, "size": size})
+            row.size, row.t = size, now
+        row.label, row.kind = label, kind #labels can change between game versions; keep the newest
+    for key, row in last.items():
+        if key not in current and row.size != 0:
+            new_points.append({"base_id": DEFAULT_BASE_ID, "item_key": key, "t": now, "size": 0})
+            row.size, row.t = 0, now
+    if new_points:
+        db.session.execute(insert(InventoryHistory), new_points)
+
+    db.session.add(InventoryTotalsHistory(
+        base_id=DEFAULT_BASE_ID, t=now, craftables=len(craftable_keys),
+        items_in_stock=sum(1 for k, v in current.items() if v > 0 and meta[k][1] == "item"),
+        fluids_in_stock=sum(1 for k, v in current.items() if v > 0 and meta[k][1] == "fluid")))
+    db.session.flush()
+    prune_history(now)
+    return True
+
+
+def prune_history(now):
+    """Delete history older than 7 days, except each key's newest row from before the cutoff (the chart's baseline).
+    Keys at 0 for over 7 days are forgotten entirely (if one comes back it starts again like a new key)."""
+    cutoff = now - timedelta(days=HISTORY_DAYS)
+    newer = aliased(InventoryHistory)
+    has_newer_baseline = db.session.query(newer.id).filter(
+        newer.base_id == InventoryHistory.base_id, newer.item_key == InventoryHistory.item_key,
+        newer.t > InventoryHistory.t, newer.t <= cutoff).exists()
+    db.session.execute(delete(InventoryHistory).where(InventoryHistory.t < cutoff, has_newer_baseline)
+                       .execution_options(synchronize_session=False))
+    gone = [row[0] for row in db.session.query(InventoryLastKnown.item_key).filter(
+        InventoryLastKnown.base_id == DEFAULT_BASE_ID, InventoryLastKnown.size == 0, InventoryLastKnown.t < cutoff)]
+    for i in range(0, len(gone), 500):
+        part = gone[i:i + 500]
+        db.session.execute(delete(InventoryHistory).where(InventoryHistory.base_id == DEFAULT_BASE_ID, InventoryHistory.item_key.in_(part)))
+        db.session.execute(delete(InventoryLastKnown).where(InventoryLastKnown.base_id == DEFAULT_BASE_ID, InventoryLastKnown.item_key.in_(part)))
+    db.session.execute(delete(InventoryTotalsHistory).where(InventoryTotalsHistory.t < cutoff))
+
+
 @inventory_bp.route("/inventory/commit", methods=["POST"])
 @require_write_key
 def inventory_commit():
@@ -177,8 +257,10 @@ def inventory_commit():
 
     #Server-side bad-read guard (design 4.3). No current snapshot = first ever upload = always accepted.
     previous = InventorySnapshot.query.filter_by(base_id=DEFAULT_BASE_ID, is_current=True).first()
-    if previous is not None and not force:
+    previous_in_stock = None
+    if previous is not None:
         previous_in_stock = InventoryItem.query.filter(InventoryItem.snapshot_id == previous.id, InventoryItem.size > 0).count()
+    if previous is not None and not force:
         if in_stock_count < previous_in_stock * DROP_GUARD_RATIO:
             #the snapshot stays open, so the script can send the same commit again with force=true
             #HTTP 200 on purpose: OpenComputers' internet library may hide the body of a 4xx reply, and the script must be able to read this one.
@@ -199,10 +281,30 @@ def inventory_commit():
     snapshot.committed_at = utc_now_naive()
     snapshot.item_count = item_count
     snapshot.is_current = True
+    #History (B3). A doubtful read (forced past the drop guard, or over 10% fewer items in stock than the last commit)
+    #is not used as the hour's point: the next commit, 5 minutes later, gets the chance instead.
+    history_written, history_error = False, None
+    doubtful = force or (previous_in_stock is not None and in_stock_count < previous_in_stock * HISTORY_MIN_RATIO)
+    if not doubtful:
+        #In a savepoint, so a history failure (database full, timeout) rolls back only the history and the inventory
+        #still goes live. Nothing was written for the hour, so the next commit simply tries again.
+        started = perf_counter()
+        try:
+            with db.session.begin_nested():
+                history_written = record_history(snapshot.id, snapshot.committed_at)
+        except Exception as exc:
+            history_error = type(exc).__name__
+            current_app.logger.exception("inventory history failed; snapshot committed without it")
+        if history_written:
+            #warning level: Flask drops info by default, and this once-an-hour line is how a slow history write gets noticed
+            current_app.logger.warning("inventory history: hourly point written in %d ms", round((perf_counter() - started) * 1000))
     db.session.commit()
 
-    return jsonify({"status":"Success", "message":"Snapshot committed.", "snapshot_id": snapshot.id,
-                    "item_count": item_count, "in_stock_count": in_stock_count})
+    reply = {"status":"Success", "message":"Snapshot committed.", "snapshot_id": snapshot.id,
+             "item_count": item_count, "in_stock_count": in_stock_count, "history_written": history_written}
+    if history_error:
+        reply["history_error"] = history_error
+    return jsonify(reply)
 
 
 #Inventory reads (public)
@@ -284,3 +386,50 @@ def get_inventory():
 @inventory_bp.route("/craftables", methods=["GET"])
 def get_craftables():
     return list_inventory(only_craftable=True, include_empty_arg_allowed=False)
+
+
+def history_days():
+    days, err = int_arg("days", HISTORY_DAYS)
+    if err:
+        return None, err
+    if not 1 <= days <= HISTORY_DAYS:
+        return None, error_reply(f"Parameter 'days' must be 1 to {HISTORY_DAYS}.", 400)
+    return days, None
+
+
+@inventory_bp.route("/inventory/history", methods=["GET"])
+def get_item_history():
+    """One key's hourly points, changes only. The first point is the amount at the start of the window (when the key
+    already had one), so the chart can hold each value until the next point."""
+    days, err = history_days()
+    if err:
+        return err
+    item_key = request.args.get("item_key")
+    if not item_key or len(item_key) > 320 or "\x00" in item_key:
+        return error_reply("Parameter 'item_key' is required (up to 320 characters).", 400)
+    known = db.session.get(InventoryLastKnown, (DEFAULT_BASE_ID, item_key))
+    if known is None:
+        return error_reply("No history for this item_key.", 404)
+
+    since = utc_now_naive() - timedelta(days=days)
+    base = InventoryHistory.query.filter(InventoryHistory.base_id == DEFAULT_BASE_ID, InventoryHistory.item_key == item_key,
+                                         InventoryHistory.t < since).order_by(InventoryHistory.t.desc()).first()
+    rows = InventoryHistory.query.filter(InventoryHistory.base_id == DEFAULT_BASE_ID, InventoryHistory.item_key == item_key,
+                                         InventoryHistory.t >= since).order_by(InventoryHistory.t).all()
+    points = ([{"t": iso_utc(since), "size": base.size}] if base is not None else []) + \
+             [{"t": iso_utc(r.t), "size": r.size} for r in rows]
+    return jsonify({"status": "Success", "item_key": item_key, "label": known.label, "kind": known.kind,
+                    "days": days, "points": points})
+
+
+@inventory_bp.route("/inventory/totals-history", methods=["GET"])
+def get_totals_history():
+    days, err = history_days()
+    if err:
+        return err
+    since = utc_now_naive() - timedelta(days=days)
+    rows = InventoryTotalsHistory.query.filter(InventoryTotalsHistory.base_id == DEFAULT_BASE_ID, InventoryTotalsHistory.t >= since)\
+        .order_by(InventoryTotalsHistory.t).all()
+    return jsonify({"status": "Success", "days": days, "points": [
+        {"t": iso_utc(r.t), "items_in_stock": r.items_in_stock, "fluids_in_stock": r.fluids_in_stock, "craftables": r.craftables}
+        for r in rows]})

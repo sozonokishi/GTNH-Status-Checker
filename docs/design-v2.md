@@ -183,6 +183,13 @@ Order agreed: split app.py (done, f631be5), then the dashboard, then request/can
 - Pruning deletes rows older than 7 days, except the newest row per key, so unchanged items keep their baseline.
 - **Size:** worst case is every stocked item changing every hour, about 4,216 x 168 = about 700k rows, roughly 70-100 MB. The realistic size is a fraction of that, within the 500 MB free tier. The owner's fallback, if this turns out too big, is daily instead of hourly.
 - The crafts table's own size is still unchecked; the owner should look at the Supabase database size.
+- **As built (B3, 2026-12-07):**
+  - Tables: `inventory_history` (key, t, size), `inventory_last_known` (each key's latest size, label and kind, so the hourly comparison is one small read) and `inventory_totals_history`.
+  - A key never seen counts as 0, so craftable-only entries at 0 get no history (and `/inventory/history` returns 404 for them) until they are in stock.
+  - Doubtful reads are not used as the hour's point; the next commit, 5 minutes later, gets the chance. A read is doubtful when it was forced past the drop guard, or when it has over 10% fewer in-stock rows than the previous commit. Added after review: a 30% short read passes the 50% guard and would otherwise chart a false collapse for an hour.
+  - History runs in a savepoint. If it fails (database full, timeout), the inventory still goes live, the error is logged, and the next commit tries again. The commit reply carries `history_written`, plus `history_error` on failure. A once-an-hour Render log line gives the write time.
+  - Endpoints: `GET /inventory/history?item_key=&days=1..7` (the first point is the amount at the window start) and `GET /inventory/totals-history?days=1..7`.
+  - Measured on local Postgres with 7,300 items and 10% hourly churn: about 2 s for the baseline commit, 0.6 s per hour after that, and 130k rows / 25 MB after a week. Supabase timing is unmeasured until the first live run.
 
 **Significant drop:**
 - Rule: a fall of 25% or more within 1 hour.

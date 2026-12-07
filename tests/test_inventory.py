@@ -890,5 +890,132 @@ if ON_POSTGRES:
     check("B2 Postgres has feed_status and completed_crafts", {"feed_status", "completed_crafts"} <= tables, tables)
 crafts_mod.utc_now_naive = _real_clock
 
+# ---------------------------------------------------------------- B3: inventory history (hourly, changes only, 7 days)
+_real_inv_clock = inventory.utc_now_naive
+INV_CLOCK = [None]
+inventory.utc_now_naive = lambda: INV_CLOCK[0]
+
+
+def at(day, hour, minute=0):
+    return datetime.datetime(2030, 1, day, hour, minute)
+
+
+def upload_at(when, items):
+    INV_CLOCK[0] = when
+    r = upload(items)
+    assert r.status_code == 200 and r.get_json()["status"] == "Success", r.get_json()
+    return r.get_json()
+
+
+def history(key, days=7):
+    return client.get("/inventory/history", query_string={"item_key": key, "days": days})
+
+
+def pts(key, days=7):
+    return [(p["t"][:16], p["size"]) for p in history(key, days).get_json()["points"]]
+
+
+reset_db()
+with appmod.app.app_context():
+    for _m in (models.InventoryHistory, models.InventoryLastKnown, models.InventoryTotalsHistory):
+        appmod.db.session.query(_m).delete()
+    appmod.db.session.commit()
+A = lambda n: item("mod:a", n, label="Alpha")
+B0 = item("mod:b", 0, craftable=True, label="Beta")
+F = lambda n: {"name": "water", "damage": 0, "label": "Water", "size": n, "craftable": False, "tag": None, "kind": "fluid"}
+C = lambda n: item("mod:c", n, label="Gamma")
+
+j = upload_at(at(1, 10, 5), [A(100), B0, F(5000)])
+check("B3 first commit of the hour writes history", j.get("history_written") is True, j)
+check("B3 first point is the baseline", pts("mod:a:0") == [("2030-01-01T10:05", 100)], pts("mod:a:0"))
+r = history("mod:a:0")
+check("B3 history response shape", r.get_json()["label"] == "Alpha" and r.get_json()["kind"] == "item" and r.get_json()["days"] == 7, r.get_json())
+check("B3 fluid key history", pts("fluid:water") == [("2030-01-01T10:05", 5000)] and history("fluid:water").get_json()["kind"] == "fluid", pts("fluid:water"))
+check("B3 craftable-only entry at 0 has no history -> 404", history("mod:b:0").status_code == 404)
+t = client.get("/inventory/totals-history").get_json()
+check("B3 totals row", [(p["items_in_stock"], p["fluids_in_stock"], p["craftables"]) for p in t["points"]] == [(1, 1, 1)], t)
+
+j = upload_at(at(1, 10, 10), [A(50), B0, F(5000)])
+check("B3 later commit in the same hour writes nothing", j.get("history_written") is False and pts("mod:a:0") == [("2030-01-01T10:05", 100)], (j, pts("mod:a:0")))
+
+j = upload_at(at(1, 11, 2), [A(50), B0, C(7)])
+check("B3 next hour: changed amount recorded", pts("mod:a:0") == [("2030-01-01T10:05", 100), ("2030-01-01T11:02", 50)], pts("mod:a:0"))
+check("B3 next hour: new key gets a first point", pts("mod:c:0") == [("2030-01-01T11:02", 7)], pts("mod:c:0"))
+check("B3 next hour: vanished key recorded as 0", pts("fluid:water") == [("2030-01-01T10:05", 5000), ("2030-01-01T11:02", 0)], pts("fluid:water"))
+upload_at(at(1, 12, 1), [A(50), B0, item("mod:d", 1)]) #mod:d keeps the in-stock count level (a 50% fall would not be recorded)
+check("B3 unchanged amount writes no row", pts("mod:a:0") == [("2030-01-01T10:05", 100), ("2030-01-01T11:02", 50)], pts("mod:a:0"))
+upload_at(at(1, 13, 0), [A(50), B0, F(10)])
+check("B3 a vanished key that comes back gets a point", pts("fluid:water")[-1] == ("2030-01-01T13:00", 10), pts("fluid:water"))
+check("B3 totals one row per hour", len(client.get("/inventory/totals-history").get_json()["points"]) == 4)
+
+# the window starts with the amount held at its start
+INV_CLOCK[0] = at(2, 10, 30)
+check("B3 days=1 starts with the amount at the window start", pts("mod:a:0", 1) == [("2030-01-01T10:30", 100), ("2030-01-01T11:02", 50)], pts("mod:a:0", 1))
+for bad in ["0", "8", "abc"]:
+    r = client.get(f"/inventory/history?item_key=mod:a:0&days={bad}")
+    check(f"B3 history days={bad} -> 400", r.status_code == 400, r.status_code)
+    r = client.get(f"/inventory/totals-history?days={bad}")
+    check(f"B3 totals-history days={bad} -> 400", r.status_code == 400, r.status_code)
+check("B3 history without item_key -> 400", client.get("/inventory/history").status_code == 400)
+check("B3 history of an unknown key -> 404", history("never:seen").status_code == 404)
+
+# pruning a week later: keep each key's newest row from before the cutoff; forget keys at 0 for over 7 days
+upload_at(at(8, 14, 0), [A(50), B0, F(10)])
+check("B3 prune keeps the baseline row and drops older ones", pts("mod:a:0") == [("2030-01-01T14:00", 50)], pts("mod:a:0"))
+check("B3 prune keeps the fluid's latest pre-cutoff row only", pts("fluid:water") == [("2030-01-01T14:00", 10)], pts("fluid:water"))
+check("B3 key at 0 for over 7 days is forgotten", history("mod:c:0").status_code == 404)
+with appmod.app.app_context():
+    left = sorted((h.item_key, str(h.t), h.size) for h in models.InventoryHistory.query.all())
+check("B3 history rows after prune", left == [("fluid:water", "2030-01-01 13:00:00", 10), ("mod:a:0", "2030-01-01 11:02:00", 50)], left)
+t = client.get("/inventory/totals-history").get_json()
+check("B3 totals older than 7 days pruned", [p["t"][:16] for p in t["points"]] == ["2030-01-08T14:00"], t)
+
+# a refused commit (drop guard) writes no history
+INV_CLOCK[0] = at(8, 15, 0)
+r = upload([B0])
+with appmod.app.app_context():
+    after = (models.InventoryHistory.query.count(), models.InventoryTotalsHistory.query.count())
+check("B3 drop-guard refusal writes no history", r.get_json()["status"] == "Refused" and after == (2, 1), (r.get_json(), after))
+# review fixes. Forced commit after the refusal above: inventory goes live, but it is not used as the hour's point
+with appmod.app.app_context():
+    _sid = appmod.InventorySnapshot.query.filter(appmod.InventorySnapshot.committed_at.is_(None)).one().id
+j = post("/inventory/commit", {"snapshot_id": _sid, "chunks": 1, "items": 1, "force": True}).get_json()
+with appmod.app.app_context():
+    after = (models.InventoryHistory.query.count(), models.InventoryTotalsHistory.query.count())
+check("B3 forced commit goes live but writes no history", j["status"] == "Success" and j["history_written"] is False and after == (2, 1), (j, after))
+j = upload_at(at(8, 15, 5), [B0])
+check("B3 the next normal commit in that hour writes it (A and water vanish)", j["history_written"] is True
+      and pts("mod:a:0")[-1] == ("2030-01-08T15:05", 0) and pts("fluid:water")[-1] == ("2030-01-08T15:05", 0), (j, pts("mod:a:0")))
+
+# a read over 10% short (but under the 50% guard) is not the hour's point
+upload_at(at(8, 16, 0), [item(f"mod:n{i}", 5) for i in range(10)] + [B0])
+j = upload_at(at(9, 10, 0), [item(f"mod:n{i}", 5) for i in range(8)] + [B0])
+check("B3 a read 20% short is not used as the hour's point", j["history_written"] is False, j)
+j = upload_at(at(9, 10, 5), [item(f"mod:n{i}", 5) for i in range(8)] + [B0])
+check("B3 ...the next commit (now within 10% of the last) is", j["history_written"] is True and pts("mod:n9:0")[-1] == ("2030-01-09T10:05", 0), (j, pts("mod:n9:0")))
+
+# duplicate keys in one snapshot are summed (and capped to BIGINT)
+j = upload_at(at(9, 11, 0), [item(f"mod:n{i}", 5) for i in range(8)] + [B0, item("mod:dup", 3), item("mod:dup", 4), item("mod:big", 2**63 - 1), item("mod:big", 2**63 - 1)])
+check("B3 duplicate keys summed, capped", pts("mod:dup:0") == [("2030-01-09T11:00", 7)] and pts("mod:big:0") == [("2030-01-09T11:00", 2**63 - 1)], (j, pts("mod:big:0")))
+
+# a history failure never blocks the inventory: the snapshot goes live, the next commit tries again
+_real_record = inventory.record_history
+def _boom(snapshot_id, now):
+    #a real database error part-way through (after some writes), so the savepoint rollback is what's tested
+    appmod.db.session.add(models.InventoryTotalsHistory(t=now, items_in_stock=1, fluids_in_stock=0, craftables=0))
+    appmod.db.session.flush()
+    appmod.db.session.add(models.InventoryHistory(item_key=None, t=now, size=1))
+    appmod.db.session.flush()
+inventory.record_history = _boom
+EXTRA = [item("mod:dup", 3), item("mod:dup", 4), item("mod:big", 2**63 - 1), item("mod:big", 1)]  #same row count as 11:00
+j = upload_at(at(9, 12, 0), [item(f"mod:n{i}", 6) for i in range(8)] + [B0] + EXTRA)
+inventory.record_history = _real_record
+check("B3 history failure: commit still Success, inventory live", j["history_written"] is False and j.get("history_error") == "IntegrityError"
+      and client.get("/inventory").get_json()["updated_at"].startswith("2030-01-09T12:00"), j)
+j = upload_at(at(9, 12, 5), [item(f"mod:n{i}", 6) for i in range(8)] + [B0] + EXTRA)
+check("B3 ...and the next commit in that hour writes the point", j["history_written"] is True and pts("mod:n0:0")[-1] == ("2030-01-09T12:05", 6), (j, pts("mod:n0:0")))
+inventory.utc_now_naive = _real_inv_clock
+reset_db()
+
 print("\nFAILURES:", failures if failures else "none")
 sys.exit(1 if failures else 0)

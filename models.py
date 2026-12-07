@@ -82,6 +82,46 @@ class CompletedCraft(db.Model):
     completed_at = db.Column(db.DateTime, nullable=False, index=True)  #naive UTC: time of the post where it was missing
 
 
+class InventoryHistory(db.Model):
+    """Hourly inventory history, CHANGES ONLY (B3, design-v2 5b): a row when a key first appears in stock, when its
+    amount moved since its last row, or when it vanished (size 0). Kept 7 days, except each key's newest row from
+    before that, which is the baseline the chart starts from."""
+    __tablename__ = "inventory_history"
+    __table_args__ = (db.Index("idx_inventory_history_key_t", "base_id", "item_key", "t"),
+                      db.Index("idx_inventory_history_t", "t"))
+
+    id = db.Column(db.BigInteger().with_variant(db.Integer, "sqlite"), primary_key=True)
+    base_id = db.Column(db.Integer, nullable=False, default=DEFAULT_BASE_ID)
+    item_key = db.Column(db.String(320), nullable=False)
+    t = db.Column(db.DateTime, nullable=False)  #naive UTC: committed_at of the snapshot that showed this amount
+    size = db.Column(db.BigInteger, nullable=False)
+
+
+class InventoryLastKnown(db.Model):
+    """Each key's latest history value, so the hourly diff reads ~7k rows instead of searching the history. Also holds
+    the label and kind the history endpoint shows (still known after an item vanished)."""
+    __tablename__ = "inventory_last_known"
+
+    base_id = db.Column(db.Integer, primary_key=True, autoincrement=False)
+    item_key = db.Column(db.String(320), primary_key=True)
+    label = db.Column(db.String(MAX_NAME_LEN), nullable=False)
+    kind = db.Column(db.String(8), nullable=False)
+    size = db.Column(db.BigInteger, nullable=False)
+    t = db.Column(db.DateTime, nullable=False)  #time of the history row that set this size
+
+
+class InventoryTotalsHistory(db.Model):
+    """One row per hour: how many distinct items / fluids were in stock and how many entries were craftable."""
+    __tablename__ = "inventory_totals_history"
+
+    id = db.Column(db.Integer, primary_key=True)
+    base_id = db.Column(db.Integer, nullable=False, default=DEFAULT_BASE_ID)
+    t = db.Column(db.DateTime, nullable=False, index=True)  #naive UTC
+    items_in_stock = db.Column(db.Integer, nullable=False)
+    fluids_in_stock = db.Column(db.Integer, nullable=False)
+    craftables = db.Column(db.Integer, nullable=False)
+
+
 class InventorySnapshot(db.Model):
     __tablename__ = "inventory_snapshots"
     #SQLite would otherwise reuse the id of a deleted snapshot, so a stale script could hit a new upload. (Postgres never reuses ids; this is ignored there.)
