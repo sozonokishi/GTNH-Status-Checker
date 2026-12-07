@@ -589,8 +589,10 @@ check("B0 setup: craft posted", r.status_code == 200, r.get_json())
 with appmod.app.app_context():
     detail_id = appmod.Crafts.query.filter_by(final_label="DetailCraft").order_by(appmod.Crafts.id.desc()).first().id
 r = client.get(f"/api/crafts/{detail_id}")
-check("known craft id -> 200 with its sub-items", r.status_code == 200 and r.get_json() == {
-    "active": [{"label": "A1", "size": 2}], "pending": [{"label": "P1", "size": 3}]}, (r.status_code, r.get_json()))
+_d = r.get_json() or {}
+check("known craft id -> 200 with its sub-items (label/size as before)", r.status_code == 200
+      and [(i["label"], i["size"]) for i in _d.get("active", [])] == [("A1", 2)]
+      and [(i["label"], i["size"]) for i in _d.get("pending", [])] == [("P1", 3)], (r.status_code, _d))
 for bad_id in [detail_id + 100000, 0, 2**31 - 1, 2**31, 10**20]:
     r = client.get(f"/api/crafts/{bad_id}")
     check(f"unknown craft id {bad_id} -> JSON 404", r.status_code == 404 and r.get_json() == {"status": "Error", "message": "Unknown craft id."},
@@ -638,6 +640,255 @@ reason = ((r.get_json() or {}).get("skipped") or [{}])[0].get("reason", "")
 check("skip reason names the label and size", r.status_code == 200 and "'Too Big'" in reason and str(2**63) in reason, r.get_json())
 r = post("/update-crafts", [{"isBusy": True, "finalOutput": {"label": "Ok", "size": 1}, "pendingItems": None, "activeItems": []}])
 check("skip reason for a non-list sub-item field names the type", r.status_code == 200 and "NoneType" in r.get_json()["skipped"][0]["reason"], r.get_json())
+
+# ---------------------------------------------------------------- B2: feed status, item_key, completed crafts, blockers, trims
+# A controllable clock: crafts.py reads the time only through utc_now_naive, so the tests can step it a minute at a time.
+import crafts as crafts_mod  # noqa: E402
+from datetime import timedelta as _td  # noqa: E402
+_real_clock = crafts_mod.utc_now_naive
+CLOCK = [_real_clock() + _td(minutes=10)]
+crafts_mod.utc_now_naive = lambda: CLOCK[0]
+
+
+def tick(seconds=60):
+    CLOCK[0] = CLOCK[0] + _td(seconds=seconds)
+
+
+def iso(dt):
+    return dt.replace(tzinfo=datetime.UTC).isoformat()
+
+
+def cpu(label, size=10, active=(), pending=(), **out):
+    return {"isBusy": True, "finalOutput": {"label": label, "size": size, **out},
+            "activeItems": [{"label": l, "size": n} for l, n in active],
+            "pendingItems": [{"label": l, "size": n} for l, n in pending]}
+
+
+def completed(hours=1):
+    return client.get(f"/crafts/completed?hours={hours}").get_json()
+
+
+def detail_latest(label):
+    with appmod.app.app_context():
+        cid = appmod.Crafts.query.filter_by(final_label=label).order_by(appmod.Crafts.id.desc()).first().id
+    return client.get(f"/api/crafts/{cid}").get_json()
+
+
+with appmod.app.app_context():
+    for _m in (models.PendingItems, models.ActiveItems, models.Crafts, models.CompletedCraft, models.FeedStatus):
+        appmod.db.session.query(_m).delete()
+    appmod.db.session.commit()
+
+j = client.get("/get-crafts?latest=true").get_json()
+check("B2 no craft post yet: updated_at null, nothing skipped, stuck_threshold 5",
+      j["updated_at"] is None and j["skipped_count"] == 0 and j["skipped"] == [] and j["stuck_threshold"] == 5 and j["data"] == [], j)
+j = completed()
+check("B2 /crafts/completed empty", j == {"status": "Success", "hours": 1, "data": []}, j)
+
+# heartbeat: a post with no busy CPU writes no craft rows but still says the feed is alive
+r = post("/update-crafts", [])
+j = client.get("/get-crafts?latest=true").get_json()
+check("B2 post with no busy CPU still sets updated_at (heartbeat)",
+      r.status_code == 200 and j["updated_at"] == iso(CLOCK[0]) and j["data"] == [], j)
+
+# item_key from name/damage; an unusable name/damage stores NULL and never skips or fails the post
+tick()
+sub = cpu("Sub Keys", 1)
+sub["activeItems"] = [{"label": "A", "size": 1, "name": "molten.tungstensteel"}]
+sub["pendingItems"] = [{"label": "P", "size": 2, "name": "gregtech:gt.metaitem.01", "damage": 11316}]
+r = post("/update-crafts", [cpu("Keyed Item", 5, name="gregtech:gt.metaitem.01", damage=11316),
+                            cpu("Keyed Fluid", 1000, name="molten.mutatedlivingsolder"),
+                            cpu("Bad Damage", 1, name="x:y", damage="abc"),
+                            cpu("Huge Damage", 1, name="x:y", damage=2**31),
+                            cpu("No Name", 1),
+                            cpu("Long Name", 1, name="n" * 256),
+                            cpu("NUL Name", 1, name="a\x00b"),
+                            cpu("Float Damage", 1, name="m", damage=3.0),
+                            sub])
+check("B2 item_key post accepted, nothing skipped", r.status_code == 200 and "skipped" not in r.get_json(), r.get_json())
+j = client.get("/get-crafts?latest=true").get_json()
+keys = {c["output_label"]: c["item_key"] for c in j["data"]}
+check("B2 craft item_keys (item, fluid, unusable -> null)", keys == {
+    "Keyed Item": "gregtech:gt.metaitem.01:11316", "Keyed Fluid": "fluid:molten.mutatedlivingsolder",
+    "Bad Damage": None, "Huge Damage": None, "No Name": None, "Long Name": None, "NUL Name": None,
+    "Float Damage": "m:3", "Sub Keys": None}, keys)
+d = detail_latest("Sub Keys")
+check("B2 sub-item item_keys in the detail", [i["item_key"] for i in d["active"]] == ["fluid:molten.tungstensteel"]
+      and [i["item_key"] for i in d["pending"]] == ["gregtech:gt.metaitem.01:11316"], d)
+with appmod.app.app_context():
+    times = {c.created_time for c in appmod.Crafts.query.all()} | {p.created_time for p in models.PendingItems.query.all()}
+check("B2 every row of a post gets the post's time", times == {CLOCK[0]}, times)
+
+# completed crafts: in the previous post, gone from this one
+tick()
+r = post("/update-crafts", [cpu("Keyed Item", 4, name="gregtech:gt.metaitem.01", damage=11316)])
+c = completed()
+check("B2 crafts missing from the next post are recorded as completed", sorted(x["output_label"] for x in c["data"]) == sorted(
+    ["Keyed Fluid", "Bad Damage", "Huge Damage", "No Name", "Long Name", "NUL Name", "Float Damage", "Sub Keys"]), c)
+fl = [x for x in c["data"] if x["output_label"] == "Keyed Fluid"]
+check("B2 completed entry fields", fl == [{"output_label": "Keyed Fluid", "item_key": "fluid:molten.mutatedlivingsolder",
+                                           "last_remaining_size": 1000, "completed_at": iso(CLOCK[0])}], fl)
+
+# a gap (script down) means we can't tell when a craft ended: nothing recorded
+tick(200)
+post("/update-crafts", [])
+tick()
+post("/update-crafts", [])
+check("B2 no completion across a gap over 70 s", len(completed()["data"]) == 8, len(completed()["data"]))
+
+# owner decision 3: no completions from a post where a CPU was skipped (the skipped craft only looks gone)
+tick()
+post("/update-crafts", [cpu("S1"), cpu("S2")])
+tick()
+r = post("/update-crafts", [cpu("S2"), {"isBusy": True, "finalOutput": {"label": "S1", "size": "lots"}, "pendingItems": [], "activeItems": []}])
+j = client.get("/get-crafts?latest=true").get_json()
+check("B2 skipped CPU reported on /get-crafts (owner decision 4)", r.status_code == 200 and j["skipped_count"] == 1
+      and j["skipped"][0]["entry"] == 1 and "'S1'" in j["skipped"][0]["reason"], j)
+check("B2 no completion recorded on a post with a skipped CPU", "S1" not in [x["output_label"] for x in completed()["data"]])
+tick()
+post("/update-crafts", [cpu("S2")])
+j = client.get("/get-crafts?latest=true").get_json()
+check("B2 next clean post clears the skipped info", j["skipped_count"] == 0 and j["skipped"] == [], j)
+check("B2 skipped craft still not recorded afterwards", "S1" not in [x["output_label"] for x in completed()["data"]])
+tick()
+post("/update-crafts", [])
+check("B2 craft ending after a clean post is recorded", [x["output_label"] for x in completed()["data"]].count("S2") == 1)
+
+# two CPUs on the same output: one record (crafts are told apart by label only; owner D6, later)
+tick()
+post("/update-crafts", [cpu("Dup", 3), cpu("Dup", 4)])
+tick()
+post("/update-crafts", [])
+check("B2 same-label crafts give one completion", [x["output_label"] for x in completed()["data"]].count("Dup") == 1)
+
+# hours parameter
+for bad in ["0", "-1", "337", "abc", "1.5"]:
+    r = client.get(f"/crafts/completed?hours={bad}")
+    check(f"B2 /crafts/completed?hours={bad} -> 400", r.status_code == 400 and r.get_json()["status"] == "Error", (r.status_code, r.get_data()[:80]))
+check("B2 /crafts/completed?hours=336 -> 200", client.get("/crafts/completed?hours=336").status_code == 200)
+with appmod.app.app_context():
+    appmod.db.session.add(models.CompletedCraft(output_label="Two Hours Ago", last_remaining_size=1, completed_at=CLOCK[0] - _td(hours=2)))
+    appmod.db.session.commit()
+check("B2 hours window excludes older completions", "Two Hours Ago" not in [x["output_label"] for x in completed(1)["data"]]
+      and "Two Hours Ago" in [x["output_label"] for x in completed(3)["data"]])
+check("B2 completed newest first", [x["completed_at"] for x in completed(3)["data"]] == sorted((x["completed_at"] for x in completed(3)["data"]), reverse=True))
+
+# latest=true is exactly the last post, and nothing once that post is over 70 s old
+tick()
+post("/update-crafts", [cpu("L1")])
+j = client.get("/get-crafts?latest=true").get_json()
+check("B2 latest = the last post's crafts", [c["output_label"] for c in j["data"]] == ["L1"], j)
+tick(100)
+j = client.get("/get-crafts?latest=true").get_json()
+check("B2 latest empty when the last post is over 70 s old, updated_at kept", j["data"] == [] and j["updated_at"] == iso(CLOCK[0] - _td(seconds=100)), j)
+j = client.get("/get-crafts").get_json()
+check("B2 default /get-crafts (last hour) still lists it", "L1" in [c["output_label"] for c in j["data"]], j)
+
+# blockers (owner D3 rule a): A2 moved until minute 3, then nothing moved for 7 posts
+tick(200)
+for a2 in (7, 8, 9, 9, 9, 9, 9, 9, 9, 9):
+    tick()
+    post("/update-crafts", [cpu("Blocked", 50, active=[("A1", 5), ("A2", a2)], pending=[("P1", 3)])])
+d = detail_latest("Blocked")
+act = {i["label"]: i for i in d["active"]}
+pen = {i["label"]: i for i in d["pending"]}
+check("B2 stuck craft: stuck true, stuck_count 7", d["stuck"] is True and d["stuck_count"] == 7 and d["stuck_threshold"] == 5, d)
+check("B2 unchanged_minutes per sub-item", (act["A1"]["unchanged_minutes"], act["A2"]["unchanged_minutes"], pen["P1"]["unchanged_minutes"]) == (9, 7, 9), d)
+check("B2 only the longest-unchanged ACTIVE item is flagged", (act["A1"]["unchanged"], act["A2"]["unchanged"], pen["P1"]["unchanged"]) == (True, False, False), d)
+
+tick(200)
+for _ in range(3):
+    tick()
+    post("/update-crafts", [cpu("Moving", 5, active=[("A", 1)])])
+d = detail_latest("Moving")
+check("B2 craft below the threshold: nothing flagged, minutes still shown",
+      d["stuck"] is False and d["active"][0]["unchanged"] is False and d["active"][0]["unchanged_minutes"] == 2, d)
+
+tick(200)
+for _ in range(6):
+    tick()
+    post("/update-crafts", [cpu("Waiting", 5, pending=[("P", 4), ("Q", 2)])])
+d = detail_latest("Waiting")
+check("B2 nothing active: the pending items are flagged instead", d["stuck"] is True and all(i["unchanged"] for i in d["pending"]), d)
+
+tick(200)
+for n in range(9):
+    tick(200 if n == 3 else 60)
+    post("/update-crafts", [cpu("Gappy", 5, active=[("A", 1)])])
+d = detail_latest("Gappy")
+check("B2 the unchanged walk stops at a gap over 70 s", d["stuck_count"] == 5 and d["active"][0]["unchanged_minutes"] == 5, d)
+
+# review fix: posts slightly under 60 s apart (script jitter) must still flag the blocker
+tick(200)
+for _ in range(6):
+    tick(59)
+    post("/update-crafts", [cpu("Jittery", 5, active=[("A", 1)])])
+d = detail_latest("Jittery")
+check("B2 59 s spacing: stuck and blocker still flagged", d["stuck"] is True and d["active"][0]["unchanged"] is True
+      and d["active"][0]["unchanged_minutes"] == 5, d)
+
+# review fix: same label twice inside one craft is summed, so minutes follow the total
+tick(200)
+for n in range(6):
+    tick()
+    post("/update-crafts", [cpu("Twins", 5, active=[("T", 1), ("T", 2 if n < 3 else 3)])])
+d = detail_latest("Twins")
+check("B2 duplicate sub-item labels: minutes from the summed amount", [i["unchanged_minutes"] for i in d["active"]] == [2, 2], d)
+
+# review fix: latest=true after a recent post with no busy CPU returns nothing, not rows whose batch_id is NULL
+with appmod.app.app_context():
+    appmod.db.session.add(models.Crafts(final_label="No Batch", remaining_size=1, stuck_count=0, batch_id=None, created_time=CLOCK[0]))
+    appmod.db.session.commit()
+tick(1)
+post("/update-crafts", [])
+j = client.get("/get-crafts?latest=true").get_json()
+check("B2 latest after an idle post is empty (no IS NULL match)", j["data"] == [], j)
+with appmod.app.app_context():
+    appmod.db.session.query(models.Crafts).filter_by(final_label="No Batch").delete()
+    appmod.db.session.commit()
+
+# retention: crafts and completed 14 days, sub-items SUBITEM_RETENTION_DAYS (2)
+with appmod.app.app_context():
+    now = CLOCK[0]
+    mk = lambda label, age: models.Crafts(final_label=label, remaining_size=1, stuck_count=0, batch_id=10**6, created_time=now - age)
+    middle = mk("Three Days Old", _td(days=3))
+    middle.pending.append(models.PendingItems(pending_label="old p", pending_size=1, created_time=now - _td(days=3)))
+    middle.active.append(models.ActiveItems(active_label="old a", active_size=1, created_time=now - _td(days=3)))
+    young = mk("One Day Old", _td(days=1))
+    young.pending.append(models.PendingItems(pending_label="young p", pending_size=1, created_time=now - _td(days=1)))
+    appmod.db.session.add_all([mk("Fifteen Days Old", _td(days=15)), middle, young,
+                               models.CompletedCraft(output_label="Done 15 Days", last_remaining_size=1, completed_at=now - _td(days=15)),
+                               models.CompletedCraft(output_label="Done 13 Days", last_remaining_size=1, completed_at=now - _td(days=13))])
+    appmod.db.session.commit()
+tick()
+post("/update-crafts", [])
+with appmod.app.app_context():
+    labels = {c.final_label for c in appmod.Crafts.query.all()}
+    sub_labels = {p.pending_label for p in models.PendingItems.query.all()} | {a.active_label for a in models.ActiveItems.query.all()}
+    done = {c.output_label for c in models.CompletedCraft.query.all()}
+check("B2 crafts older than 14 days trimmed, younger kept", "Fifteen Days Old" not in labels and {"Three Days Old", "One Day Old"} <= labels, labels)
+check("B2 sub-items older than 2 days trimmed, younger kept", "old p" not in sub_labels and "old a" not in sub_labels and "young p" in sub_labels, sub_labels)
+check("B2 completed crafts older than 14 days trimmed", "Done 15 Days" not in done and "Done 13 Days" in done, done)
+
+# settings from the environment never crash the app
+os.environ["GTNH_TEST_INT"] = "abc"
+check("B2 env_int: bad value -> default", crafts_mod.env_int("GTNH_TEST_INT", 2, 1) == 2)
+os.environ["GTNH_TEST_INT"] = "0"
+check("B2 env_int: below minimum -> minimum", crafts_mod.env_int("GTNH_TEST_INT", 2, 1) == 1)
+os.environ["GTNH_TEST_INT"] = "7"
+check("B2 env_int: good value", crafts_mod.env_int("GTNH_TEST_INT", 2, 1) == 7)
+del os.environ["GTNH_TEST_INT"]
+check("B2 env_int: unset -> default", crafts_mod.env_int("GTNH_TEST_INT", 2, 1) == 2)
+
+# schema: the model's index names match the live ones (B1 SQL), and the new tables exist
+check("B2 sub-item created_time indexes named like live", {i.name for i in models.PendingItems.__table__.indexes} == {"idx_pending_items_created_time"}
+      and {i.name for i in models.ActiveItems.__table__.indexes} == {"idx_active_items_created_time"})
+if ON_POSTGRES:
+    with appmod.app.app_context():
+        tables = set(appmod.db.session.execute(appmod.db.text(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'")).scalars())
+    check("B2 Postgres has feed_status and completed_crafts", {"feed_status", "completed_crafts"} <= tables, tables)
+crafts_mod.utc_now_naive = _real_clock
 
 print("\nFAILURES:", failures if failures else "none")
 sys.exit(1 if failures else 0)

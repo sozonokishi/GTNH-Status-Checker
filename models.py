@@ -18,6 +18,9 @@ class Crafts(db.Model):
     stuck_count = db.Column(db.Integer, default=0)
     created_time = db.Column(db.DateTime, default=func.now(), nullable=False)
     batch_id = db.Column(db.Integer, default=None)
+    #item_key (B2, 2026-12-07): same id as inventory ("name:damage", or "fluid:name" for fluids, which CPU stacks report
+    #with no damage). NULL for rows from before B2, or when the script sent no usable name. Live column added by hand (B1 SQL).
+    item_key = db.Column(db.String(320), default=None)
 
     pending = db.relationship("PendingItems", back_populates="crafts", cascade="all, delete-orphan")
     active = db.relationship("ActiveItems", back_populates="crafts", cascade="all, delete-orphan")
@@ -25,11 +28,14 @@ class Crafts(db.Model):
 
 class PendingItems(db.Model):
     __tablename__ = "pending_items"
+    #index: the 2-day trim runs on every craft post. Same name as the live index (B1 SQL, 2026-12-07)
+    __table_args__ = (db.Index("idx_pending_items_created_time", "created_time"),)
 
     id = db.Column(db.Integer, primary_key=True)
     pending_label = db.Column(db.String(255), nullable=False)
     pending_size = db.Column(db.BigInteger, nullable=False)
     created_time = db.Column(db.DateTime, default=func.now(), nullable=False)
+    item_key = db.Column(db.String(320), default=None)
 
     craft_id = db.Column(db.Integer, db.ForeignKey("crafts.id", ondelete="CASCADE"), nullable=False)
 
@@ -38,15 +44,42 @@ class PendingItems(db.Model):
     
 class ActiveItems(db.Model):
     __tablename__ = "active_items"
+    #index: the 2-day trim runs on every craft post. Same name as the live index (B1 SQL, 2026-12-07)
+    __table_args__ = (db.Index("idx_active_items_created_time", "created_time"),)
 
     id = db.Column(db.Integer, primary_key=True)
     active_label = db.Column(db.String(255), nullable=False)
     active_size = db.Column(db.BigInteger, nullable=False)
     created_time = db.Column(db.DateTime, default=func.now(), nullable=False)
+    item_key = db.Column(db.String(320), default=None)
 
     craft_id = db.Column(db.Integer, db.ForeignKey("crafts.id", ondelete="CASCADE"), nullable=False)
 
     crafts = db.relationship("Crafts", back_populates="active")
+
+
+class FeedStatus(db.Model):
+    """One row per base: what the last craft post looked like. Needed because a post with no busy CPU writes no
+    craft rows, so 'when did the game last report' and 'which crafts did it report' can't come from crafts."""
+    __tablename__ = "feed_status"
+
+    base_id = db.Column(db.Integer, primary_key=True, autoincrement=False)
+    last_craft_post_at = db.Column(db.DateTime)            #naive UTC, set on every accepted /update-crafts
+    last_craft_batch_id = db.Column(db.Integer)            #batch the last post wrote, NULL if it had no busy CPU
+    last_skipped_count = db.Column(db.Integer, nullable=False, default=0)
+    last_skipped_json = db.Column(db.Text)                 #[{"entry", "reason"}] of the last post, or NULL
+
+
+class CompletedCraft(db.Model):
+    """A craft that was in one post and gone from the next (finished OR cancelled: the game can't tell). Kept 14 days."""
+    __tablename__ = "completed_crafts"
+
+    id = db.Column(db.Integer, primary_key=True)
+    base_id = db.Column(db.Integer, nullable=False, default=DEFAULT_BASE_ID)
+    output_label = db.Column(db.String(255), nullable=False)
+    item_key = db.Column(db.String(320))
+    last_remaining_size = db.Column(db.BigInteger, nullable=False)
+    completed_at = db.Column(db.DateTime, nullable=False, index=True)  #naive UTC: time of the post where it was missing
 
 
 class InventorySnapshot(db.Model):

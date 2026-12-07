@@ -199,7 +199,11 @@ Order agreed: split app.py (done, f631be5), then the dashboard, then request/can
 - No completion is recorded across a gap over 70 s, because the previous batch is stale.
 - Highlighted for 1 hour, the same view for everyone. Kept 14 days like crafts.
 
-**Stuck:** `stuck_count` at or above a threshold (default 5, i.e. about 5 minutes unchanged), configurable.
+- **As built (B2, 2026-12-07):** the previous post is read from `feed_status` (its time and batch). Owner decision: nothing is recorded from a post where any CPU was skipped, because a skipped craft only looks gone. `GET /crafts/completed?hours=1` (1-336), newest first.
+- **Known limits (as of 2026-12-07, accepted):** (1) A craft that really ends in a post with a skipped CPU is never recorded. Only the latest post's skips are stored (`skipped_count`/`skipped` on `/get-crafts`), so the loss is not flagged later. (2) Crafts are told apart by label (owner D6, deferred), so two CPUs on the same output give one completion. A second same-label CPU in one post is also compared with the first CPU's row for `stuck_count`, as before B2. (3) Two overlapping posts could share a `batch_id`; this heals on the next post. The script posts from one client every 60 s, so it is not expected.
+
+**Stuck:** `stuck_count` at or above a threshold (default 5, i.e. about 5 minutes unchanged), configurable (`STUCK_THRESHOLD`).
+- **"Waiting on" (owner D3 rule a, built in B2):** `/api/crafts/<id>` gives each sub-item `unchanged_minutes`. The server walks back through the same label's posts, up to 3 h, stopping at a gap over 70 s, and rounds to the nearest minute, because posts drift a second or two around 60 s. When the craft is stuck, `unchanged: true` marks the active (in-machine) items unchanged longest, at or above the threshold. If no active item qualifies, it marks the pending ones instead. Same-label stacks inside one craft are summed.
 
 **New read endpoints** (planned, names may change in review):
 - a dashboard summary (totals, counts, highlights);

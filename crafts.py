@@ -1,14 +1,64 @@
 from flask import Blueprint, request, jsonify, current_app
-from sqlalchemy import delete
+from sqlalchemy import delete, false
+from sqlalchemy.orm import selectinload
 from datetime import datetime, UTC, timedelta
+import json
+import os
 
 from extensions import db
-from models import Crafts, PendingItems, ActiveItems
-from common import require_write_key, error_reply, to_int, boolean_mapper, MAX_INT32, MAX_INT64
+from models import Crafts, PendingItems, ActiveItems, FeedStatus, CompletedCraft, DEFAULT_BASE_ID, MAX_NAME_LEN
+from common import require_write_key, error_reply, to_int, boolean_mapper, int_arg, utc_now_naive, MAX_INT32, MAX_INT64
 
 crafts_bp = Blueprint("crafts", __name__)
 
-CUTOFF_TIME = 14 #days
+CUTOFF_TIME = 14 #days: crafts and completed crafts
+CHAIN_GAP = timedelta(minutes=1, seconds=10) #two posts at most this far apart are consecutive (posts come every 60 s)
+BLOCKER_LOOKBACK = timedelta(hours=3) #how far back the "waiting on X" walk looks
+MAX_COMPLETED_HOURS = 24 * CUTOFF_TIME
+
+
+def env_int(name, default, minimum):
+    """Integer setting from the environment; a missing or bad value falls back to the default (never crashes the app)."""
+    try:
+        return max(minimum, int(os.getenv(name, default)))
+    except ValueError:
+        return default
+
+
+#Settings (Render environment variables)
+SUBITEM_RETENTION_DAYS = env_int("SUBITEM_RETENTION_DAYS", 2, 1) #owner decision 2026-12-06: sub-items 2 days, crafts 14
+STUCK_THRESHOLD = env_int("STUCK_THRESHOLD", 5, 1)               #stuck_count at or above this = stuck (about that many minutes)
+
+
+def storable_text(text):
+    #Postgres refuses NUL in text, and a lone surrogate (e.g. "\ud800") can't be encoded; either would 500 the whole post
+    if "\x00" in text:
+        return False
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def stack_item_key(stack):
+    """item_key for a CPU stack, matching inventory keys: "fluid:<name>" when there is no damage (that is how CPU stacks
+    report fluids, checked in-game 2026-12-07), else "<name>:<damage>". CPU stacks never carry the NBT tag, so tagged
+    items get the plain key. None when the name or damage is unusable: the row is still stored, just without a key."""
+    name = stack.get("name")
+    if not isinstance(name, str) or not name or len(name) > MAX_NAME_LEN or not storable_text(name):
+        return None
+    damage = stack.get("damage")
+    if damage is None:
+        return f"fluid:{name}"
+    damage = to_int(damage)
+    if damage is None or not -2**31 <= damage < 2**31:
+        return None
+    return f"{name}:{damage}"
+
+
+def iso_utc(value):
+    return value.replace(tzinfo=UTC).isoformat() if value is not None else None
 
 
 #Checks the /update-crafts body before anything is written.
@@ -19,16 +69,6 @@ def check_cpu_list(data):
     skipped lists {"entry", "reason"} for busy CPUs left out of this post."""
     if not isinstance(data, list):
         return "Body must be a JSON list of CPU objects.", []
-
-    def storable_text(text):
-        #Postgres refuses NUL in text, and a lone surrogate (e.g. "\ud800") can't be encoded; either would 500 the whole post
-        if "\x00" in text:
-            return False
-        try:
-            text.encode("utf-8")
-        except UnicodeEncodeError:
-            return False
-        return True
 
     def good_item(entry):
         ok = (isinstance(entry, dict) and isinstance(entry.get("label"), str) and len(entry["label"]) <= 255
@@ -73,6 +113,22 @@ def check_cpu_list(data):
             skipped.append({"entry": position, "reason": problem})
     return None, skipped
 
+
+def record_completions(prev_batch_id, prev_post_at, current_labels, now):
+    """Crafts in the previous post that are missing from this one ended (finished or cancelled). One record per label:
+    crafts are told apart by label only, so two CPUs on the same output count as one (owner: fix later)."""
+    seen = set()
+    #created_time = the previous post's time (one timestamp per post) lets this use idx_crafts_created_time;
+    #batch_id alone has no index and would scan the whole table every minute
+    rows = Crafts.query.filter(Crafts.created_time == prev_post_at, Crafts.batch_id == prev_batch_id).order_by(Crafts.id).all()
+    for row in rows:
+        if row.final_label in current_labels or row.final_label in seen:
+            continue
+        seen.add(row.final_label)
+        db.session.add(CompletedCraft(base_id=DEFAULT_BASE_ID, output_label=row.final_label, item_key=row.item_key,
+                                      last_remaining_size=row.remaining_size, completed_at=now))
+
+
 #APIs
 @crafts_bp.route("/update-crafts", methods=["POST"])
 @require_write_key
@@ -89,77 +145,69 @@ def update_crafts():
         current_app.logger.warning("update-crafts skipped CPU entry %s: %s", s["entry"], s["reason"])
     skipped_entries = {s["entry"] for s in skipped}
 
-    cpus = [cpu for position, cpu in enumerate(data) if cpu.get("isBusy")==True and position not in skipped_entries]
-    time_baseline_on_call = datetime.now(UTC).replace(tzinfo=None)
-    one_minute_ago = time_baseline_on_call - timedelta(minutes=1, seconds=10) #buffer 10 seconds
+    cpus = [cpu for position, cpu in enumerate(data)
+            if cpu.get("isBusy") == True and cpu.get("finalOutput") is not None and position not in skipped_entries]
+    now = utc_now_naive()
+    chain_start = now - CHAIN_GAP
+
+    #What the previous post reported. Read before anything below changes it.
+    feed = db.session.get(FeedStatus, DEFAULT_BASE_ID)
+    prev_post_at = feed.last_craft_post_at if feed else None
+    prev_batch_id = feed.last_craft_batch_id if feed else None
 
     row = Crafts.query.order_by(Crafts.id.desc()).first()
-    latest_batch_id = row.batch_id if row is not None else None
+    batch_id = (row.batch_id or 0) + 1 if row is not None else 1
 
-    #applies when the table is empty (first run, or everything was purged) or the batch id is still null.
-    if latest_batch_id == None:
-        latest_batch_id = 0
-
-    batch_id = latest_batch_id + 1
-
-
-    #gather data from final outputs
     for cpu in cpus:
-        #if there is even crafts to being with
-        if cpu.get("finalOutput") is not None:
-            #Check if it's a craft from the past, also calling the items to the added into the "Crafts" table
-            final_label = cpu.get("finalOutput")["label"]
-            remaining_size = cpu.get("finalOutput")["size"]
-            stuck_count = 0
+        final_output = cpu["finalOutput"]
+        final_label = final_output["label"]
+        stuck_count = 0
 
-            #don't get confused with the craft_row, the one above creates a new row, this one below, queries the existing Crafts db
-            last_same_craft_row = Crafts.query\
-                .filter(Crafts.final_label == final_label)\
-                .filter(Crafts.created_time >= one_minute_ago)\
-                .order_by(Crafts.id.desc()).first()
+        #the same label within the last 70 s is most probably the same craft: if nothing moved, it's one minute more stuck
+        last_same_craft_row = Crafts.query\
+            .filter(Crafts.final_label == final_label)\
+            .filter(Crafts.created_time >= chain_start)\
+            .order_by(Crafts.id.desc()).first()
+        if last_same_craft_row:
+            last_pending_tuple = tuple(sorted([p.pending_label, p.pending_size] for p in last_same_craft_row.pending))
+            last_active_tuple = tuple(sorted([a.active_label, a.active_size] for a in last_same_craft_row.active))
+            pending_tuple = tuple(sorted([p["label"], p["size"]] for p in cpu["pendingItems"]))
+            active_tuple = tuple(sorted([a["label"], a["size"]] for a in cpu["activeItems"]))
+            if last_pending_tuple == pending_tuple and active_tuple == last_active_tuple:
+                stuck_count = last_same_craft_row.stuck_count + 1
 
-            #if this label exist within the last 1 minute, it would mean that it is most probably a continuation
-            if last_same_craft_row:
-                #check if pending items and active items are exactly the same
-                last_pending_info = last_same_craft_row.pending
-                last_active_info = last_same_craft_row.active
+        #created_time is set here (not by the database default) so every row of one post shares one timestamp
+        craft_row = Crafts(final_label=final_label, remaining_size=final_output["size"], stuck_count=stuck_count,
+                           batch_id=batch_id, created_time=now, item_key=stack_item_key(final_output))
+        db.session.add(craft_row)
+        for item in cpu["pendingItems"]:
+            db.session.add(PendingItems(pending_label=item["label"], pending_size=item["size"], created_time=now,
+                                        item_key=stack_item_key(item), crafts=craft_row))
+        for item in cpu["activeItems"]:
+            db.session.add(ActiveItems(active_label=item["label"], active_size=item["size"], created_time=now,
+                                       item_key=stack_item_key(item), crafts=craft_row))
 
-                last_pending_tuple = tuple(sorted([p.pending_label, p.pending_size] for p in last_pending_info))
-                last_active_tuple = tuple(sorted([a.active_label, a.active_size] for a in last_active_info))
+    #Ended crafts: only when the previous post is recent enough to compare with (a gap means we can't know what ended
+    #when), and only when no CPU was skipped (a skipped craft is missing from this post without having ended).
+    consecutive = prev_post_at is not None and timedelta(0) <= now - prev_post_at <= CHAIN_GAP
+    if consecutive and prev_batch_id is not None and not skipped:
+        record_completions(prev_batch_id, prev_post_at, {cpu["finalOutput"]["label"] for cpu in cpus}, now)
 
-                pending_tuple = tuple(sorted([p["label"], p["size"]] for p in cpu.get("pendingItems")))
-                active_tuple = tuple(sorted([a["label"], a["size"]] for a in cpu.get("activeItems")))
+    #Retention. Each post only deletes about a minute's worth, using the created_time indexes.
+    craft_cutoff = now - timedelta(days=CUTOFF_TIME)
+    db.session.execute(delete(Crafts).where(Crafts.created_time < craft_cutoff))
+    subitem_cutoff = now - timedelta(days=SUBITEM_RETENTION_DAYS)
+    db.session.execute(delete(PendingItems).where(PendingItems.created_time < subitem_cutoff))
+    db.session.execute(delete(ActiveItems).where(ActiveItems.created_time < subitem_cutoff))
+    db.session.execute(delete(CompletedCraft).where(CompletedCraft.completed_at < craft_cutoff))
 
-                if last_pending_tuple == pending_tuple and active_tuple == last_active_tuple:
-                    stuck_count = last_same_craft_row.stuck_count + 1
-
-
-            #now we can determine the chain_count, let's add the row's value
-            craft_row = Crafts(final_label=final_label, remaining_size=remaining_size, stuck_count= stuck_count, batch_id = batch_id)
-
-            db.session.add(craft_row)
-
-            #for Pending table
-            for pending_item in cpu.get("pendingItems"):
-                pending_label = pending_item["label"]
-                pending_size = pending_item["size"]
-                pending_item_row = PendingItems(pending_label=pending_label, pending_size=pending_size, crafts=craft_row)
-
-                db.session.add(pending_item_row)
-
-            #for Active table
-            for active_item in cpu.get("activeItems"):
-                active_label = active_item["label"]
-                active_size = active_item["size"]
-                active_item_row = ActiveItems(active_label=active_label, active_size=active_size, crafts=craft_row)
-
-                db.session.add(active_item_row)
-
-
-    #Delete data past cutoff time
-    cutoff_datetime = datetime.now() - timedelta(days=CUTOFF_TIME)
-    delete_statement = delete(Crafts).where(Crafts.created_time < cutoff_datetime)
-    db.session.execute(delete_statement)
+    if feed is None:
+        feed = FeedStatus(base_id=DEFAULT_BASE_ID)
+        db.session.add(feed)
+    feed.last_craft_post_at = now
+    feed.last_craft_batch_id = batch_id if cpus else None
+    feed.last_skipped_count = len(skipped)
+    feed.last_skipped_json = json.dumps(skipped) if skipped else None
 
     db.session.commit()
 
@@ -170,27 +218,40 @@ def update_crafts():
     return jsonify(reply)
 
 
+def feed_fields(feed):
+    """Freshness and skip info shared by the craft read endpoints."""
+    skipped = json.loads(feed.last_skipped_json) if feed is not None and feed.last_skipped_json else []
+    return {
+        "updated_at": iso_utc(feed.last_craft_post_at) if feed is not None else None, #last accepted craft post; null if never
+        "stuck_threshold": STUCK_THRESHOLD,
+        "skipped_count": feed.last_skipped_count if feed is not None else 0, #CPUs the last post couldn't read
+        "skipped": skipped,
+    }
+
+
 @crafts_bp.route("/get-crafts", methods=["GET"])
 def get_crafts():
     #setting up possible filters
-    now_utc = datetime.now(UTC)
+    now_utc = utc_now_naive().replace(tzinfo=UTC) #same clock as the writes (and the tests can move it)
     filter_statements = []
 
     #filter created to time
     created_to = request.args.get("to")
     try:
         created_to = datetime.fromisoformat(created_to)
-    except:
+    except (TypeError, ValueError):
         created_to = now_utc
     filter_statements.append(Crafts.created_time <= created_to)
 
     #filter created from time
-    created_from = request.args.get("from") 
+    created_from = request.args.get("from")
     try:
         created_from = datetime.fromisoformat(created_from)
-    except:
+    except (TypeError, ValueError):
         created_from = created_to - timedelta(hours=1) #going to just have whatever created_to - 1 if there is no value
     filter_statements.append(Crafts.created_time >= created_from)
+
+    feed = db.session.get(FeedStatus, DEFAULT_BASE_ID)
 
     #filter to only take latest batch
     latest_arg = request.args.get("latest")
@@ -201,37 +262,99 @@ def get_crafts():
             return jsonify({"status":"Error", "message":"Parameter 'latest' must be one of ['true','1'] or ['false','0'] (case insensitive)."}), 400
 
         if isLatest:
-            #get the latest batch id
-            row = Crafts.query.order_by(Crafts.id.desc()).first()
-            #empty table: nothing to filter on, and the query below will simply return no rows
-            if row is not None:
-                filter_statements.append(Crafts.batch_id == row.batch_id)
-                #also make sure the craft is within 1 minute of the call (with around 10 seconds buffer)
-                filter_statements.append(Crafts.created_time >= now_utc - timedelta(minutes=1, seconds=10))
+            if feed is not None:
+                #exactly what the last post reported, if it is recent: nothing if it had no busy CPU or is over 70 s old
+                recent = feed.last_craft_post_at is not None and utc_now_naive() - feed.last_craft_post_at <= CHAIN_GAP
+                batch = feed.last_craft_batch_id if recent else None
+                #never compare with None: that becomes "batch_id IS NULL" and would match old rows without a batch
+                filter_statements.append(Crafts.batch_id == batch if batch is not None else false())
+            else:
+                #no post since this code was deployed: the old rule (newest batch, if within 70 s)
+                row = Crafts.query.order_by(Crafts.id.desc()).first()
+                if row is not None:
+                    filter_statements.append(Crafts.batch_id == row.batch_id)
+                    filter_statements.append(Crafts.created_time >= now_utc - CHAIN_GAP)
 
+    crafts_query = Crafts.query.filter(*filter_statements).order_by(Crafts.created_time.desc(), Crafts.id.desc()).all()
 
-    #filter and query for all
-    crafts_query = Crafts.query.filter(*filter_statements).order_by(Crafts.created_time.desc()).all()
-
-    #creating the items to be returned.
-    data = []
-    for craft in crafts_query:
-        data.append(
-            {
-                "craft_id": craft.id,
-                "output_label": craft.final_label,
-                "remaining_size": craft.remaining_size,
-                "batch_id": craft.batch_id,
-                "stuck_count": craft.stuck_count
-            }
-        )
-
+    data = [
+        {
+            "craft_id": craft.id,
+            "output_label": craft.final_label,
+            "item_key": craft.item_key,
+            "remaining_size": craft.remaining_size,
+            "batch_id": craft.batch_id,
+            "stuck_count": craft.stuck_count
+        }
+        for craft in crafts_query
+    ]
 
     return jsonify({
+        "status": "Success",
+        **feed_fields(feed),
         "from": created_from.isoformat(),
         "to": created_to.isoformat(),
         "data": data
     })
+
+
+@crafts_bp.route("/crafts/completed", methods=["GET"])
+def get_completed_crafts():
+    """Crafts that ended (finished or cancelled; the game can't tell) in the last `hours` hours, newest first."""
+    hours, err = int_arg("hours", 1)
+    if err:
+        return err
+    if not 1 <= hours <= MAX_COMPLETED_HOURS:
+        return error_reply(f"Parameter 'hours' must be 1 to {MAX_COMPLETED_HOURS}.", 400)
+    since = utc_now_naive() - timedelta(hours=hours)
+    rows = CompletedCraft.query.filter(CompletedCraft.base_id == DEFAULT_BASE_ID, CompletedCraft.completed_at >= since)\
+        .order_by(CompletedCraft.completed_at.desc(), CompletedCraft.id.desc()).all()
+    return jsonify({
+        "status": "Success",
+        "hours": hours,
+        "data": [{"output_label": r.output_label, "item_key": r.item_key, "last_remaining_size": r.last_remaining_size,
+                  "completed_at": iso_utc(r.completed_at)} for r in rows],
+    })
+
+
+def unchanged_minutes(craft):
+    """For each sub-item of this craft: how many minutes its amount has stayed the same, walking back through the
+    earlier posts of the same craft (same label, posts at most 70 s apart). Returns {("pending"|"active", label): minutes}."""
+    rows = Crafts.query.options(selectinload(Crafts.pending), selectinload(Crafts.active))\
+        .filter(Crafts.final_label == craft.final_label,
+                Crafts.created_time < craft.created_time,
+                Crafts.created_time >= craft.created_time - BLOCKER_LOOKBACK)\
+        .order_by(Crafts.created_time.desc(), Crafts.id.desc()).all()
+    chain = [craft]
+    for row in rows:
+        last = chain[-1]
+        if row.created_time >= last.created_time:
+            continue #another CPU on the same label in the same post
+        if last.created_time - row.created_time > CHAIN_GAP:
+            break
+        chain.append(row)
+
+    def amounts(row, kind):
+        #two stacks with the same label in one craft are summed (labels are what the dashboard shows)
+        totals = {}
+        pairs = [(p.pending_label, p.pending_size) for p in row.pending] if kind == "pending" else                 [(a.active_label, a.active_size) for a in row.active]
+        for label, size in pairs:
+            totals[label] = totals.get(label, 0) + size
+        return totals
+
+    result = {}
+    for kind in ("pending", "active"):
+        current = amounts(craft, kind)
+        for label, size in current.items():
+            since = craft.created_time
+            for earlier in chain[1:]:
+                if amounts(earlier, kind).get(label) != size:
+                    break
+                since = earlier.created_time
+            #rounded, not floored: posts come every ~60 s give or take, so 5 stuck posts can span 299 s; flooring
+            #would show 4 minutes and the blocker (minutes >= threshold) would never be flagged
+            result[(kind, label)] = round((craft.created_time - since).total_seconds() / 60)
+    return result
 
 
 @crafts_bp.route("/api/crafts/<int:crafts_id>", methods=["GET"])
@@ -241,9 +364,36 @@ def get_crafts_detail(crafts_id):
     if craft is None:
         #unknown id, or a craft already deleted by the 14-day cleanup: JSON 404 instead of a 500 page
         return error_reply("Unknown craft id.", 404)
-    data = {}
 
-    data["active"] = [{"label":active_item.active_label, "size": active_item.active_size} for active_item in craft.active]
-    data["pending"] = [{"label":pending_item.pending_label, "size": pending_item.pending_size} for pending_item in craft.pending]
+    minutes = unchanged_minutes(craft)
+    stuck = (craft.stuck_count or 0) >= STUCK_THRESHOLD
 
-    return jsonify(data)
+    #"Waiting on X" (owner decision 2026-12-07, option a): when the craft is stuck, the likely blocker is the item in a
+    #machine (active) whose amount has stayed the same the longest; pending items only if nothing active qualifies.
+    blockers = set()
+    if stuck:
+        for kind in ("active", "pending"):
+            candidates = {label: m for (k, label), m in minutes.items() if k == kind and m >= STUCK_THRESHOLD}
+            if candidates:
+                longest = max(candidates.values())
+                blockers = {(kind, label) for label, m in candidates.items() if m == longest}
+                break
+
+    def sub_items(items, kind, label_attr, size_attr):
+        out = []
+        for item in items:
+            label = getattr(item, label_attr)
+            out.append({"label": label, "size": getattr(item, size_attr), "item_key": item.item_key,
+                        "unchanged_minutes": minutes.get((kind, label), 0), "unchanged": (kind, label) in blockers})
+        return out
+
+    return jsonify({
+        "craft_id": craft.id,
+        "output_label": craft.final_label,
+        "item_key": craft.item_key,
+        "stuck_count": craft.stuck_count,
+        "stuck": stuck,
+        "stuck_threshold": STUCK_THRESHOLD,
+        "active": sub_items(craft.active, "active", "active_label", "active_size"),
+        "pending": sub_items(craft.pending, "pending", "pending_label", "pending_size"),
+    })
