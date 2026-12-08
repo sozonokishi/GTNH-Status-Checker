@@ -92,7 +92,10 @@ def to_small_id(value):
 
 def read_json_object():
     """Parse the body as a JSON object. Returns (dict, None) or (None, error response)."""
-    body = request.get_json(silent=True) #silent: bad JSON gives None instead of raising
+    try:
+        body = request.get_json(silent=True) #silent: bad JSON gives None instead of raising
+    except RecursionError: #absurdly deep nesting is not a ValueError, so silent does not cover it
+        body = None
     if not isinstance(body, dict):
         return None, error_reply("Body must be a JSON object.", 400)
     return body, None

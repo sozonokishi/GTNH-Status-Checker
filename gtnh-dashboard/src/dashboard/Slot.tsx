@@ -3,6 +3,7 @@ import { exact, modName, slotAmount } from './format'
 import { iconUrl, placeholder } from './icons'
 import type { Kind } from './types'
 import { McText, plain } from './mcText'
+import { StarIcon } from './PrefsUi'
 
 // The single place that decides how an item or fluid icon looks.
 export function ItemIcon({ itemKey, label }: { itemKey: string; label: string }) {
@@ -29,12 +30,13 @@ export interface SlotProps {
   px?: 32 | 48
   selected?: boolean
   onClick?: () => void
+  mark?: 'fav' | 'ignored' // a favourite gets a star in the corner; an ignored one is dimmed
   noAmount?: boolean // the row already shows the amount as text: don't repeat it on the icon
 }
 
 // In-game style slot: bevelled square, icon, amount bottom-right, "Craft" for
 // craftable-but-empty, and a hover/focus/long-press tooltip like the game's.
-export default function Slot({ itemKey, label, size, kind = 'item', craftable, name, note, px = 48, selected, onClick, noAmount }: SlotProps) {
+export default function Slot({ itemKey, label, size, kind = 'item', craftable, name, note, px = 48, selected, onClick, noAmount, mark }: SlotProps) {
   const wrap = useRef<HTMLSpanElement>(null)
   const timer = useRef<number | undefined>(undefined)
   const hide = useRef<number | undefined>(undefined)
@@ -48,10 +50,11 @@ export default function Slot({ itemKey, label, size, kind = 'item', craftable, n
   }
   const empty = size === 0 && craftable
   const mod = modName(name ?? itemKey, kind)
-  const cls = 'slot s' + px + (selected ? ' selected' : '') + (kind === 'fluid' ? ' fluid' : '')
+  const cls = 'slot s' + px + (selected ? ' selected' : '') + (mark === 'ignored' ? ' ignored' : '') + (kind === 'fluid' ? ' fluid' : '')
   const inner = (
     <>
       <ItemIcon itemKey={itemKey} label={label} />
+      {mark === 'fav' && <StarIcon />}
       {noAmount ? null : empty ? <b className="amt craft">Craft</b> : size > 0 || !craftable ? <b className="amt">{slotAmount(size)}</b> : null}
     </>
   )
@@ -84,7 +87,7 @@ export default function Slot({ itemKey, label, size, kind = 'item', craftable, n
       {onClick ? (
         <button
           className={cls}
-          aria-label={`${plain(label)}, ${exact(size, kind)}`}
+          aria-label={`${plain(label)}, ${exact(size, kind)}${mark === 'fav' ? ', favourite' : mark === 'ignored' ? ', ignored' : ''}`}
           onClick={() => {
             if (long.current) long.current = false
             else {

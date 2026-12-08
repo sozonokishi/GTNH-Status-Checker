@@ -401,49 +401,76 @@ def history_since():
 
 
 #Inventory reads (public)
-def list_inventory(only_craftable, include_empty_arg_allowed):
-    page, err = int_arg("page", 1)
+MAX_KEYS = 500    #POST /inventory/query: most item_keys one request may ask for
+MAX_EXCLUDE = 2000 #...and most it may leave out
+KEY_LEN = InventoryItem.item_key.type.length
+
+
+def params_int(params, name, default):
+    """Like int_arg, but reads from a params mapping (GET: request.args, all strings). Returns (value, None) or (None, error)."""
+    raw = params.get(name)
+    if raw is None:
+        return default, None
+    try:
+        return int(raw), None
+    except (ValueError, TypeError):
+        return None, error_reply(f"Parameter '{name}' must be an integer.", 400)
+
+
+def list_inventory(params, only_craftable, include_empty_arg_allowed, keys=None, exclude=None):
+    """The shared read behind GET /inventory, GET /craftables and POST /inventory/query. `params` maps parameter names to
+    strings (request.args, or the POST body after query_inventory turned numbers and bools into their string forms).
+    `keys`: only these item_keys (include_empty then defaults to true, and the reply lists `missing`). `exclude`: these
+    item_keys are left out before total and paging."""
+    page, err = params_int(params, "page", 1)
     if err:
         return err
-    page_size, err = int_arg("page_size", 50)
+    page_size, err = params_int(params, "page_size", 50)
     if err:
         return err
     if not 1 <= page <= MAX_PAGE or page_size < 1:
         return error_reply(f"'page' must be 1 to {MAX_PAGE} and 'page_size' must be 1 or more.", 400)
     page_size = min(page_size, MAX_PAGE_SIZE)
 
-    change_hours = request.args.get("change_hours")
+    change_hours = params.get("change_hours")
     if change_hours is not None:
         if change_hours not in tuple(str(h) for h in CHANGE_HOURS):
             return error_reply("Parameter 'change_hours' must be 1, 24 or 168.", 400)
         change_hours = int(change_hours)
 
-    sort = request.args.get("sort", "label")
+    sort = params.get("sort", "label")
     if sort not in ("label", "size", "change"):
         return error_reply("Parameter 'sort' must be 'label', 'size' or 'change'.", 400)
     if sort == "change" and change_hours is None:
         return error_reply("Parameter 'sort=change' needs 'change_hours' (1, 24 or 168).", 400)
     #names read A-Z, amounts read biggest first, changes read biggest fall first: each gets its natural default direction
-    order = request.args.get("order", "desc" if sort == "size" else "asc")
+    order = params.get("order", "desc" if sort == "size" else "asc")
     if order not in ("asc", "desc"):
         return error_reply("Parameter 'order' must be 'asc' or 'desc'.", 400)
 
-    include_empty = only_craftable #craftable-but-empty rows are the point of /craftables
-    if include_empty_arg_allowed and request.args.get("include_empty") is not None:
+    include_empty = only_craftable or keys is not None #craftable-but-empty rows are the point of /craftables; a favorite at 0 must show
+    if include_empty_arg_allowed and params.get("include_empty") is not None:
         try:
-            include_empty = boolean_mapper(request.args.get("include_empty"), True, False)
+            include_empty = boolean_mapper(params.get("include_empty"), True, False)
         except ValueError:
             return error_reply("Parameter 'include_empty' must be one of ['true','1'] or ['false','0'] (case insensitive).", 400)
 
-    if "\x00" in (request.args.get("search") or ""):
+    search = params.get("search")
+    if search is not None and not isinstance(search, str):
+        return error_reply("Parameter 'search' must be a string.", 400)
+    if "\x00" in (search or ""):
         return error_reply("Parameter 'search' must not contain NUL characters.", 400) #Postgres refuses them
+    if search and not valid_utf8(search):
+        return error_reply("Parameter 'search' must be valid UTF-8 text.", 400)
 
-    kind = request.args.get("kind")
+    kind = params.get("kind")
     if kind is not None and kind not in ITEM_KINDS:
         return error_reply("Parameter 'kind' must be 'item' or 'fluid'.", 400)
 
     current = InventorySnapshot.query.filter_by(base_id=DEFAULT_BASE_ID, is_current=True).first()
     reply = {"status":"Success", "updated_at": None, "total": 0, "page": page, "page_size": page_size, "items": []}
+    if keys is not None:
+        reply["missing"] = list(keys) #nothing is in stock when there is no snapshot, so every key is missing
     if current is None:
         return jsonify(reply)
     reply["updated_at"] = current.committed_at.replace(tzinfo=UTC).isoformat()
@@ -455,9 +482,13 @@ def list_inventory(only_craftable, include_empty_arg_allowed):
         filters.append(InventoryItem.size > 0)
     if kind is not None:
         filters.append(InventoryItem.kind == kind)
+    if keys is not None:
+        filters.append(InventoryItem.item_key.in_(keys)) #at most MAX_KEYS
+    if exclude:
+        filters.append(InventoryItem.item_key.notin_(exclude)) #at most MAX_EXCLUDE (2000) bound parameters in one statement
 
     display_label = func.coalesce(InventoryItem.plain_label, InventoryItem.label)
-    search = (request.args.get("search") or "").strip()
+    search = (search or "").strip()
     if search:
         #escape LIKE wildcards so searching for "50%" or "a_b" matches literally. '!' is the escape character
         #because a backslash is treated differently by different database settings.
@@ -468,6 +499,10 @@ def list_inventory(only_craftable, include_empty_arg_allowed):
 
     query = InventoryItem.query.filter(*filters)
     reply["total"] = query.count()
+    if keys is not None: #independent of kind, search and include_empty: has the key a row in this snapshot at all?
+        present = {row[0] for row in db.session.query(InventoryItem.item_key).filter(
+            InventoryItem.snapshot_id == current.id, InventoryItem.item_key.in_(keys)).distinct()}
+        reply["missing"] = [key for key in keys if key not in present]
     offset = (page - 1) * page_size
     changes = None
     if sort == "change":
@@ -533,12 +568,66 @@ def snapshot_changes(snapshot_id, hours):
 
 @inventory_bp.route("/inventory", methods=["GET"])
 def get_inventory():
-    return list_inventory(only_craftable=False, include_empty_arg_allowed=True)
+    return list_inventory(request.args, only_craftable=False, include_empty_arg_allowed=True)
 
 
 @inventory_bp.route("/craftables", methods=["GET"])
 def get_craftables():
-    return list_inventory(only_craftable=True, include_empty_arg_allowed=False)
+    return list_inventory(request.args, only_craftable=True, include_empty_arg_allowed=False)
+
+
+def valid_utf8(text):
+    """False for a lone UTF-16 surrogate (JSON "\\ud800"): it parses, but the database driver cannot encode it."""
+    try:
+        text.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def key_list(body, name, limit):
+    """The body's list of item_keys, de-duplicated in request order. Returns (list or None if absent, None) or (None, error)."""
+    raw = body.get(name)
+    if raw is None:
+        return None, None
+    if not isinstance(raw, list):
+        return None, error_reply(f"'{name}' must be a list of item_key strings.", 400)
+    if len(raw) > limit:
+        return None, error_reply(f"'{name}' can hold at most {limit} item_keys.", 400)
+    for position, key in enumerate(raw):
+        if not isinstance(key, str) or not key or len(key) > KEY_LEN or "\x00" in key or not valid_utf8(key):
+            return None, error_reply(f"{name}[{position}] must be a non-empty string up to {KEY_LEN} characters, valid UTF-8 text, without NUL.", 400)
+    return list(dict.fromkeys(raw)), None
+
+
+@inventory_bp.route("/inventory/query", methods=["POST"])
+def query_inventory():
+    """GET /inventory with the filters in a JSON body, plus `keys` (only these item_keys) and `exclude` (leave these out).
+    A POST so that hundreds of keys fit (a GET request line is limited to about 4 KB). Public, like the GET."""
+    body, err = read_json_object()
+    if err:
+        return err
+    keys, err = key_list(body, "keys", MAX_KEYS)
+    if err:
+        return err
+    exclude, err = key_list(body, "exclude", MAX_EXCLUDE)
+    if err:
+        return err
+
+    params = {}
+    for name in ("page", "page_size", "change_hours", "sort", "order", "include_empty", "kind", "search"):
+        value = body.get(name)
+        if value is None: #null counts as absent
+            continue
+        if name in ("page", "page_size", "change_hours") and not isinstance(value, bool):
+            value = to_int(value) if isinstance(value, (int, float)) else value #JSON number -> its string form below
+            value = str(value) if value is not None else "?" #a fractional number: not an integer
+        elif name == "include_empty" and isinstance(value, bool):
+            value = "true" if value else "false"
+        elif name in ("page", "page_size", "change_hours"):
+            value = "?" #a JSON bool is not a number
+        params[name] = value
+    return list_inventory(params, only_craftable=False, include_empty_arg_allowed=True, keys=keys, exclude=exclude)
 
 
 def history_days():

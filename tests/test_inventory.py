@@ -1238,5 +1238,178 @@ del os.environ["GTNH_TEST_F"]
 inventory.utc_now_naive = _real_inv_clock
 reset_db()
 
+# ---------------------------------------------------------------- POST /inventory/query (favorites / ignore, 2026-12-08)
+def q(body=None, **kw):
+    return client.post("/inventory/query", json=body, **kw)
+
+
+def keys_of(j):
+    return [i["item_key"] for i in j["items"]]
+
+
+reset_db()
+for _m in (models.InventoryHistory, models.InventoryLastKnown, models.InventoryTotalsHistory):
+    with appmod.app.app_context():
+        appmod.db.session.query(_m).delete()
+        appmod.db.session.commit()
+j = q({"keys": ["mod:a:0", "mod:b:0"]}).get_json()
+check("Q no snapshot: empty reply, missing = every key (deduped, request order)",
+      j["total"] == 0 and j["items"] == [] and j["updated_at"] is None and j["missing"] == ["mod:a:0", "mod:b:0"]
+      and q({"keys": ["b", "a", "b"]}).get_json()["missing"] == ["b", "a"], j)
+check("Q no snapshot, no keys: no 'missing' field", "missing" not in q({}).get_json())
+
+QI = [item(f"q:i{n:02d}", 100 + n, label=f"Item {n:02d}") for n in range(10)] + [
+    item("q:zero", 0, craftable=True, label="Zero Fav"),
+    item("q:dup", 10, label="Dup A"), item("q:dup", 20, label="Dup B"), #same name, damage and tag = same item_key twice
+    {"name": "lava", "damage": 0, "label": "Lava", "size": 50000, "craftable": False, "tag": None, "kind": "fluid"}]
+upload(QI)
+DUPK = appmod.make_item_key("q:dup", 0, None)
+j = q({"page_size": 100}).get_json()
+check("Q empty body = GET defaults (in stock only, same reply as GET)",
+      j == {**client.get("/inventory?page_size=100").get_json()} and "missing" not in j and j["total"] == 13, j["total"])
+j = q({"keys": ["q:i03:0", "q:i05:0"]}).get_json()
+check("Q keys filter", sorted(keys_of(j)) == ["q:i03:0", "q:i05:0"] and j["total"] == 2 and j["missing"] == [], j)
+j = q({"keys": ["q:zero:0", "q:i01:0"]}).get_json()
+check("Q keys: 0-size favorite is returned (include_empty defaults true)", sorted(keys_of(j)) == ["q:i01:0", "q:zero:0"], j)
+j = q({"keys": ["q:zero:0"], "include_empty": False}).get_json()
+check("Q keys + include_empty=false: 0-size hidden, but not 'missing'", j["items"] == [] and j["missing"] == [], j)
+j = q({"keys": ["q:zero:0"], "include_empty": "0"}).get_json()
+check("Q include_empty accepts the string forms", j["items"] == [] and j["missing"] == [], j)
+j = q({"keys": ["q:i01:0", "nope:0", "fluid:lava", "nope:0"]}).get_json()
+check("Q missing: only keys with no row at all, deduped, in request order", j["missing"] == ["nope:0"] and j["total"] == 2, j)
+j = q({"keys": ["q:i01:0", "fluid:lava"], "kind": "fluid", "search": "zzz"}).get_json()
+check("Q missing ignores kind/search filters", j["items"] == [] and j["missing"] == [], j)
+j = q({"keys": []}).get_json()
+check("Q keys=[] -> no rows, missing []", j["items"] == [] and j["total"] == 0 and j["missing"] == [], j)
+j = q({"keys": [DUPK, "q:i01:0"]}).get_json()
+check("Q duplicate item_key (two rows, one key) -> both rows, no error",
+      j["total"] == 3 and keys_of(j).count(DUPK) == 2 and j["missing"] == [], j)
+j = q({"keys": [DUPK], "change_hours": 1, "sort": "change"})
+check("Q duplicate key with changes: ok", j.status_code == 200 and set(j.get_json()["changes"]) == {DUPK}, j.get_json())
+
+j = q({"exclude": [f"q:i{n:02d}:0" for n in range(5)], "page_size": 4, "sort": "label"}).get_json()
+check("Q exclude: total drops and pages stay full",
+      j["total"] == 8 and len(j["items"]) == 4 and not set(keys_of(j)) & {f"q:i{n:02d}:0" for n in range(5)}, j)
+j2 = q({"exclude": [f"q:i{n:02d}:0" for n in range(5)], "page_size": 4, "page": 2}).get_json()
+check("Q exclude: page 2 full, no overlap, no gaps", len(j2["items"]) == 4 and not set(keys_of(j)) & set(keys_of(j2)), j2)
+j = q({"keys": ["q:i01:0", "q:i02:0", "q:i03:0"], "exclude": ["q:i02:0", "never:0"]}).get_json()
+check("Q keys + exclude", sorted(keys_of(j)) == ["q:i01:0", "q:i03:0"] and j["total"] == 2 and j["missing"] == [], j)
+j = q({"exclude": ["q:i01:0", "q:i01:0"]}).get_json()
+check("Q exclude with a duplicate entry is fine", j["total"] == 12, j)
+j = q({"exclude": []}).get_json()
+check("Q exclude=[] changes nothing", j["total"] == 13, j)
+big = [f"x:{n}:0" for n in range(2000)]
+check("Q exclude of exactly 2000 keys accepted", q({"exclude": big}).status_code == 200)
+check("Q keys of exactly 500 accepted", q({"keys": big[:500]}).status_code == 200)
+j = q({"exclude": big[:1999] + ["q:i00:0"], "include_empty": True}).get_json()
+check("Q 2000 excludes (chunked) still apply", "q:i00:0" not in keys_of(j) and j["total"] == 13, j["total"])
+j = q({"keys": ["q:i01:0"], "page": "1", "page_size": "5"}).get_json()
+check("Q numeric strings accepted for page/page_size", j["page"] == 1 and j["page_size"] == 5, j)
+j = q({"page": 2, "page_size": 5, "sort": "size", "order": "asc"}).get_json()
+check("Q JSON numbers and sort/order work like GET", j == client.get("/inventory?page=2&page_size=5&sort=size&order=asc").get_json(), j)
+j = q({"kind": "fluid"}).get_json()
+check("Q kind and search", keys_of(j) == ["fluid:lava"] and keys_of(q({"search": "item 03"}).get_json()) == ["q:i03:0"])
+j = q({"page": None, "sort": None, "keys": None, "exclude": None, "search": None}).get_json()
+check("Q null fields count as absent", j["total"] == 13 and "missing" not in j, j)
+_r = q({}, headers={"Origin": "http://example.test"})
+check("Q is public (no key needed) and CORS-open", _r.status_code == 200 and _r.headers.get("Access-Control-Allow-Origin") in ("*", "http://example.test"), dict(_r.headers))
+_r = client.options("/inventory/query", headers={"Origin": "http://example.test", "Access-Control-Request-Method": "POST",
+                                                 "Access-Control-Request-Headers": "content-type"})
+check("Q CORS preflight allows POST with Content-Type", _r.status_code in (200, 204) and _r.headers.get("Access-Control-Allow-Origin") in ("*", "http://example.test")
+      and "content-type" in _r.headers.get("Access-Control-Allow-Headers", "").lower(), (_r.status_code, dict(_r.headers)))
+
+# sort=change with exclude, on real history
+_qclock = inventory.utc_now_naive
+inventory.utc_now_naive = lambda: INV_CLOCK[0]
+reset_db()
+for _m in (models.InventoryHistory, models.InventoryLastKnown, models.InventoryTotalsHistory):
+    with appmod.app.app_context():
+        appmod.db.session.query(_m).delete()
+        appmod.db.session.commit()
+CH = lambda a, b, c: [item("c:a", a, label="A"), item("c:b", b, label="B"), item("c:c", c, label="C"), item("c:d", 1000, label="D")]
+upload_at(at(20, 10, 5), CH(1000, 1000, 1000))
+upload_at(at(20, 11, 5), CH(500, 900, 1100))
+INV_CLOCK[0] = at(20, 11, 30)
+j = q({"change_hours": 1, "sort": "change"}).get_json()
+check("Q sort=change baseline (same as GET)", keys_of(j) == ["c:a:0", "c:b:0", "c:d:0", "c:c:0"]
+      and j == client.get("/inventory?change_hours=1&sort=change").get_json(), keys_of(j))
+j = q({"change_hours": 1, "sort": "change", "exclude": ["c:a:0"], "page_size": 2}).get_json()
+check("Q sort=change + exclude: total and page computed after the filter; changes only for listed rows",
+      keys_of(j) == ["c:b:0", "c:d:0"] and j["total"] == 3 and set(j["changes"]) == {"c:b:0", "c:d:0"}
+      and j["changes"]["c:b:0"]["pct"] == -10.0, j)
+j = q({"change_hours": "1", "sort": "change", "order": "desc", "keys": ["c:a:0", "c:c:0", "gone:0"]}).get_json()
+check("Q sort=change + keys + missing", keys_of(j) == ["c:c:0", "c:a:0"] and j["missing"] == ["gone:0"], j)
+inventory.utc_now_naive = _qclock
+
+# validation: same messages as GET, 400 JSON
+def bad(name, body, text=None, raw=None):
+    r = q(body) if raw is None else client.post("/inventory/query", data=raw, content_type="application/json")
+    j = r.get_json(silent=True)
+    check(f"Q 400: {name}", r.status_code == 400 and isinstance(j, dict) and j.get("status") == "Error"
+          and (text is None or text in j.get("message", "")), (r.status_code, j))
+
+
+bad("body is a list", [1, 2], "JSON object")
+bad("body is a string", "x", "JSON object")
+bad("body is null", None, "JSON object")
+bad("malformed JSON", None, "JSON object", raw="{not json")
+bad("empty body", None, "JSON object", raw="")
+bad("keys not a list", {"keys": "q:i01:0"}, "'keys' must be a list")
+bad("keys an object", {"keys": {"a": 1}}, "'keys' must be a list")
+bad("exclude not a list", {"exclude": 5}, "'exclude' must be a list")
+bad("keys non-string", {"keys": ["a", 5]}, "keys[1]")
+bad("keys null element", {"keys": [None]}, "keys[0]")
+bad("exclude non-string", {"exclude": [["a"]]}, "exclude[0]")
+bad("keys empty string", {"keys": [""]}, "keys[0]")
+bad("exclude empty string", {"exclude": ["ok", ""]}, "exclude[1]")
+bad("keys NUL", {"keys": ["a\u0000b"]}, "keys[0]")
+bad("exclude NUL", {"exclude": ["a\u0000b"]}, "exclude[0]")
+bad("keys too long (321)", {"keys": ["k" * 321]}, "keys[0]")
+bad("exclude too long (321)", {"exclude": ["k" * 321]}, "exclude[0]")
+check("Q key of exactly 320 characters accepted", q({"keys": ["k" * 320]}).get_json()["missing"] == ["k" * 320])
+bad("501 keys", {"keys": [f"k{n}" for n in range(501)]}, "at most 500")
+bad("2001 exclude", {"exclude": [f"k{n}" for n in range(2001)]}, "at most 2000")
+bad("page 0", {"page": 0}, "'page' must be 1 to")
+bad("page_size 0", {"page_size": 0}, "'page_size'")
+bad("page fractional", {"page": 1.5}, "Parameter 'page' must be an integer")
+bad("page non-numeric string", {"page": "abc"}, "Parameter 'page' must be an integer")
+bad("page bool", {"page": True}, "Parameter 'page' must be an integer")
+bad("page list", {"page": [1]}, "Parameter 'page' must be an integer")
+bad("page_size object", {"page_size": {}}, "Parameter 'page_size' must be an integer")
+bad("page huge", {"page": 10**30}, "'page' must be 1 to")
+bad("change_hours 5", {"change_hours": 5}, "'change_hours' must be 1, 24 or 168")
+bad("change_hours bool", {"change_hours": True}, "'change_hours'")
+bad("change_hours 1.5", {"change_hours": 1.5}, "'change_hours'")
+bad("sort bad", {"sort": "nope"}, "'sort' must be")
+bad("sort list", {"sort": ["size"]}, "'sort' must be")
+bad("sort=change without change_hours", {"sort": "change"}, "needs 'change_hours'")
+bad("order bad", {"order": "up"}, "'order' must be")
+bad("include_empty bad", {"include_empty": "maybe"}, "'include_empty' must be")
+bad("include_empty number 2", {"include_empty": 2}, "'include_empty' must be")
+bad("kind bad", {"kind": "gas"}, "'kind' must be")
+bad("search not a string", {"search": 5}, "'search' must be a string")
+bad("search NUL", {"search": "a\u0000"}, "NUL")
+bad("keys lone surrogate", None, "keys[0]", raw='{"keys": ["a\\ud800"]}')
+bad("exclude lone surrogate", None, "exclude[1]", raw='{"exclude": ["ok", "\\udc00b"]}')
+bad("search lone surrogate", None, "valid UTF-8", raw='{"search": "x\\ud800"}')
+check("Q a valid surrogate pair (emoji) is accepted", client.post("/inventory/query", data='{"keys": ["a\\ud83d\\ude00"]}',
+      content_type="application/json").status_code == 200)
+_deep = "[" * 100000 + "]" * 100000
+bad("deeply nested JSON (query)", None, "JSON object", raw=_deep)
+_r = client.post("/inventory/chunk", data=_deep, content_type="application/json", headers=H)
+check("deeply nested JSON on /inventory/chunk: 400 JSON, not 500", _r.status_code == 400 and _r.get_json()["status"] == "Error", _r.status_code)
+check("Q 400 body has the usual shape", q([]).get_json().get("status") == "Error")
+check("Q GET on the POST route: 405", client.get("/inventory/query").status_code == 405)
+
+# GET unchanged
+upload(QI)
+check("Q GET /inventory ignores keys/exclude and has no 'missing'",
+      client.get("/inventory?keys=q:i01:0&exclude=q:i01:0").get_json()["total"] == 13
+      and "missing" not in client.get("/inventory").get_json())
+check("Q GET errors unchanged", client.get("/inventory?page=x").get_json()["message"] == "Parameter 'page' must be an integer."
+      and client.get("/inventory?include_empty=maybe").status_code == 400 and client.get("/craftables?kind=gas").status_code == 400)
+check("Q GET /craftables unchanged", client.get("/craftables").status_code == 200)
+reset_db()
+
 print("\nFAILURES:", failures if failures else "none")
 sys.exit(1 if failures else 0)

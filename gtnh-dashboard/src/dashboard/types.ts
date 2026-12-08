@@ -127,6 +127,24 @@ export interface InventoryResponse {
   change_hours?: ChangeHours
   history_since?: string | null // when hourly history began
   changes?: Record<string, Change | null>
+  // POST /inventory/query with `keys` only: the keys that have no row at all in the current snapshot
+  missing?: string[]
+}
+
+// POST /inventory/query body: the GET /inventory parameters as JSON, plus two key lists.
+// keys (at most 500): only these rows; include_empty then defaults to true.
+// exclude (at most 2000): leave these rows out, before the total and the paging are worked out.
+export interface InventoryQueryBody {
+  page?: number
+  page_size?: number
+  sort?: 'label' | 'size' | 'change'
+  order?: 'asc' | 'desc'
+  change_hours?: ChangeHours
+  include_empty?: boolean
+  kind?: Kind
+  search?: string
+  keys?: string[]
+  exclude?: string[]
 }
 
 // GET /summary: everything the top of the page needs in one cheap call

@@ -16,13 +16,17 @@ export class ApiError extends Error {
   }
 }
 
-export async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+async function request<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS)
   const onAbort = () => ctrl.abort()
   signal?.addEventListener('abort', onAbort)
   try {
-    const r = await fetch(API_BASE + path, { signal: ctrl.signal, headers: { Accept: 'application/json' } })
+    const init: RequestInit =
+      body === undefined
+        ? { signal: ctrl.signal, headers: { Accept: 'application/json' } }
+        : { method: 'POST', signal: ctrl.signal, headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+    const r = await fetch(API_BASE + path, init)
     if (!r.ok) {
       let msg = `HTTP ${r.status}`
       try {
@@ -43,6 +47,10 @@ export async function getJson<T>(path: string, signal?: AbortSignal): Promise<T>
     signal?.removeEventListener('abort', onAbort)
   }
 }
+
+export const getJson = <T,>(path: string, signal?: AbortSignal) => request<T>(path, undefined, signal)
+// Only for read-only queries whose input is too big for a URL (POST /inventory/query). It changes nothing on the server.
+export const postJson = <T,>(path: string, body: unknown, signal?: AbortSignal) => request<T>(path, body, signal)
 
 // ---- hooks
 
@@ -65,6 +73,17 @@ interface PollState<T> {
 // Fetches `path` now, then every `everyMs` (null: once). Pauses while the tab is hidden and refetches when it
 // comes back. `path` null: does nothing. The last good data stays put when a refetch fails.
 export function usePoll<T>(path: string | null, everyMs: number | null): Poll<T> {
+  return usePollWith<T>(path, (signal) => getJson<T>(path!, signal), everyMs)
+}
+
+// Same, for any request: `id` says "this is the same request" (a new id fetches again and marks the old data
+// stale), `fetcher` makes it. Only `id` is compared; the newest fetcher is the one used.
+export function usePollWith<T>(id: string | null, fetcher: (signal: AbortSignal) => Promise<T>, everyMs: number | null): Poll<T> {
+  const path = id
+  const fetchRef = useRef(fetcher)
+  useEffect(() => {
+    fetchRef.current = fetcher
+  })
   const [s, setS] = useState<PollState<T>>({ data: null, error: null, at: null, donePath: null, okPath: null })
   useEffect(() => {
     if (path == null) return
@@ -77,7 +96,7 @@ export function usePoll<T>(path: string | null, everyMs: number | null): Poll<T>
       clearTimeout(retry)
       inflight = true
       try {
-        const data = await getJson<T>(path, ctrl.signal)
+        const data = await fetchRef.current(ctrl.signal)
         if (alive) setS({ data, error: null, at: Date.now(), donePath: path, okPath: path })
       } catch (e) {
         if (alive) {
