@@ -7,6 +7,7 @@ from common import error_reply
 import models #registers the tables with db before create_all
 from crafts import crafts_bp
 from inventory import inventory_bp
+from summary import summary_bp
 
 app = Flask(__name__)
 CORS(app)
@@ -22,6 +23,7 @@ data = {}
 
 app.register_blueprint(crafts_bp)
 app.register_blueprint(inventory_bp)
+app.register_blueprint(summary_bp)
 
 with app.app_context():
     db.create_all()

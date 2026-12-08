@@ -1014,6 +1014,190 @@ check("B3 history failure: commit still Success, inventory live", j["history_wri
       and client.get("/inventory").get_json()["updated_at"].startswith("2030-01-09T12:00"), j)
 j = upload_at(at(9, 12, 5), [item(f"mod:n{i}", 6) for i in range(8)] + [B0] + EXTRA)
 check("B3 ...and the next commit in that hour writes the point", j["history_written"] is True and pts("mod:n0:0")[-1] == ("2030-01-09T12:05", 6), (j, pts("mod:n0:0")))
+
+# ---------------------------------------------------------------- B4: drops, /inventory changes, plain_label, /summary
+import common  # noqa: E402
+reset_db()
+with appmod.app.app_context():
+    for _m in (models.InventoryHistory, models.InventoryLastKnown, models.InventoryTotalsHistory,
+               models.PendingItems, models.ActiveItems, models.Crafts, models.CompletedCraft, models.FeedStatus):
+        appmod.db.session.query(_m).delete()
+    appmod.db.session.commit()
+inventory._drops_cache.update(entry=None)
+inventory._changes_cache.clear()
+crafts_mod.utc_now_naive = lambda: CLOCK[0]
+CLOCK[0] = at(15, 9, 0)
+INV_CLOCK[0] = at(15, 9, 0)
+
+
+def drops():
+    return client.get("/inventory/drops").get_json()
+
+
+def summary():
+    return client.get("/summary").get_json()
+
+
+def fl(name, n):
+    return {"name": name, "damage": 0, "label": name.title(), "size": n, "craftable": False, "tag": None, "kind": "fluid"}
+
+
+PADS = [item(f"mod:pad{i}", 5) for i in range(20)]  #keeps the in-stock count steady, so every hourly point is recorded
+def stock(iron=1000, gold=1000, tiny=50, edge=64, lava=40000, water=15000, gone=500, rising=100, newkey=None):
+    rows = [item("mod:iron", iron, label="Iron"), item("mod:gold", gold, label="Gold"), item("mod:tiny", tiny, label="Tiny"),
+            item("mod:edge", edge, label="Edge"), fl("lava", lava), item("mod:rising", rising, label="Rising")]
+    rows += [fl("water", water)] if water else []
+    rows += [item("mod:gone", gone, label="Gone")] if gone else []
+    rows += [item("mod:new", newkey, label="New")] if newkey else []
+    return rows + PADS
+LATER = dict(iron=700, gold=800, tiny=0, edge=48, lava=20000, water=0, gone=0, rising=200, newkey=10)
+
+j = summary()
+check("B4 /summary with nothing yet", j == {"status": "Success", "crafts_updated_at": None, "inventory_updated_at": None,
+      "history_updated_at": None,
+      "stuck_threshold": 5, "totals": {"items_in_stock": 0, "fluids_in_stock": 0, "craftables": 0},
+      "counts": {"crafts_in_progress": 0, "stuck": 0, "completed_last_hour": 0, "drops": 0}}, j)
+j = drops()
+check("B4 drops with no history: empty, settings shown", j == {"status": "Success", "ratio": 0.25, "window_hours": 1, "min_item": 64,
+      "min_fluid": 16000, "before_at": None, "after_at": None, "data": []}, j)
+
+upload_at(at(15, 10, 0), stock())
+j = drops()
+check("B4 drops with one hourly point: nothing to compare yet", j["data"] == [] and j["before_at"] is None
+      and j["after_at"].startswith("2030-01-15T10:00"), j)
+upload_at(at(15, 10, 40), stock(**LATER))
+check("B4 owner decision: a fall in the live snapshot is not a drop until it is an hourly point", drops()["data"] == [], drops())
+
+j = upload_at(at(15, 11, 5), stock(**LATER))
+j = drops()
+got = [(d["item_key"], d["pct_change"]) for d in j["data"]]
+check("B4 drops: 25%+ falls from at least the minimum, biggest fall first",
+      got == [("mod:gone:0", -100.0), ("fluid:lava", -50.0), ("mod:iron:0", -30.0), ("mod:edge:0", -25.0)], got)
+iron = next(d for d in j["data"] if d["item_key"] == "mod:iron:0")
+check("B4 drop row fields", (iron["label"], iron["kind"], iron["before"], iron["after"], iron["before_at"][:16], iron["after_at"][:16])
+      == ("Iron", "item", 1000, 700, "2030-01-15T10:00", "2030-01-15T11:05"), iron)
+check("B4 drop sparkline points (24 h, changes only)", [(p["t"][:16], p["size"]) for p in iron["points"]]
+      == [("2030-01-15T10:00", 1000), ("2030-01-15T11:05", 700)], iron["points"])
+lava = next(d for d in j["data"] if d["item_key"] == "fluid:lava")
+check("B4 fluid drop uses the fluid minimum and says kind fluid", lava["kind"] == "fluid" and lava["before"] == 40000, lava)
+check("B4 not drops: -20%, below the item minimum (50), below the fluid minimum (15000 mB), new key, rise",
+      not {"mod:gold:0", "mod:tiny:0", "fluid:water", "mod:new:0", "mod:rising:0"} & {d["item_key"] for d in j["data"]}, got)
+with appmod.app.app_context():
+    _same = inventory.compute_drops() is inventory.compute_drops()
+check("B4 drops answer is cached per pair of points (same object until a new point)", _same)
+inventory.MANY_KEYS = 0
+inventory._drops_cache.update(entry=None)
+_many = drops()
+inventory.MANY_KEYS = 500
+inventory._drops_cache.update(entry=None)
+check("B4 many-keys path: same drops", _many == j and len(_many["data"]) == 4, _many)
+
+# a short live read (30% fewer in stock: under the 50% guard, so it goes live) raises no false drops
+r = upload_at(at(15, 11, 30), PADS)
+check("B4 a short live read changes nothing in drops", [(d["item_key"], d["pct_change"]) for d in drops()["data"]] == got, drops())
+upload_at(at(15, 12, 5), stock(**LATER))
+check("B4 an hour later with no further fall: no drops", drops()["data"] == [] and drops()["before_at"].startswith("2030-01-15T11:05"), drops())
+
+# /inventory?change_hours: live amount against the amount at the hourly point change_hours ago
+upload_at(at(15, 12, 20), stock(**{**LATER, "iron": 350, "rising": 300}))
+INV_CLOCK[0] = at(15, 12, 25)
+j = client.get("/inventory?change_hours=1&page_size=50").get_json()
+ch = j["changes"]
+check("B4 changes: fall, no change, rise", ch["mod:iron:0"] == {"before": 700, "pct": -50.0} and ch["mod:gold:0"] == {"before": 800, "pct": 0.0}
+      and ch["fluid:lava"] == {"before": 20000, "pct": 0.0} and ch["mod:rising:0"] == {"before": 200, "pct": 50.0}, ch)
+check("B4 changes: null below the minimum (48 items, 10 items, 5 items)", ch["mod:edge:0"] is None and ch["mod:new:0"] is None
+      and ch["mod:pad0:0"] is None, ch)
+check("B4 changes: one entry per listed item, plus change_hours and history_since", set(ch) == {i["item_key"] for i in j["items"]}
+      and j["change_hours"] == 1 and j["history_since"].startswith("2030-01-15T10:00"), (j.get("change_hours"), j.get("history_since")))
+j = client.get("/inventory?change_hours=24").get_json()
+check("B4 changes before the first hourly point are all null", all(v is None for v in j["changes"].values()) and j["changes"], j["changes"])
+check("B4 no change_hours -> no changes field (old shape)", "changes" not in client.get("/inventory").get_json())
+
+j = client.get("/inventory?change_hours=1&sort=change&page_size=50").get_json()
+order = [i["item_key"] for i in j["items"]]
+check("B4 sort=change: biggest fall first, unchanged by id, rise, then no-change rows last",
+      order[:4] == ["mod:iron:0", "mod:gold:0", "fluid:lava", "mod:rising:0"] and all(j["changes"][k] is None for k in order[4:])
+      and j["total"] == len(order), order)
+j = client.get("/inventory?change_hours=1&sort=change&order=desc&page_size=50").get_json()
+order = [i["item_key"] for i in j["items"]]
+check("B4 sort=change desc: biggest rise first, nulls still last", order[:4] == ["mod:rising:0", "mod:gold:0", "fluid:lava", "mod:iron:0"]
+      and all(j["changes"][k] is None for k in order[4:]), order)
+j = client.get("/inventory?change_hours=1&sort=change&page=2&page_size=1").get_json()
+check("B4 sort=change pages", [i["item_key"] for i in j["items"]] == ["mod:gold:0"] and list(j["changes"]) == ["mod:gold:0"] and j["total"] > 20, j)
+j = client.get("/inventory?change_hours=1&sort=change&kind=fluid").get_json()
+check("B4 sort=change respects filters", [i["item_key"] for i in j["items"]] == ["fluid:lava"], j)
+# the many-keys path (one grouped pass instead of per-key lookups) gives the same answers
+_by_key = client.get("/inventory?change_hours=1&sort=change&page_size=50").get_json()
+inventory.MANY_KEYS = 0
+inventory._changes_cache.clear()
+_grouped = client.get("/inventory?change_hours=1&sort=change&page_size=50").get_json()
+inventory.MANY_KEYS = 500
+inventory._changes_cache.clear()
+check("B4 many-keys path: same changes and order", _grouped["changes"] == _by_key["changes"]
+      and [i["item_key"] for i in _grouped["items"]] == [i["item_key"] for i in _by_key["items"]], _grouped["changes"])
+for qs in ["sort=change", "change_hours=2", "change_hours=abc", "change_hours=1&sort=bogus"]:
+    r = client.get("/inventory?" + qs)
+    check(f"B4 /inventory?{qs} -> 400", r.status_code == 400, r.get_json())
+
+# the changes cache follows the snapshot: a new upload is reflected at once
+upload_at(at(15, 12, 22), stock(**{**LATER, "iron": 140, "rising": 300}))
+INV_CLOCK[0] = at(15, 12, 25)
+check("B4 changes refresh on a new snapshot", client.get("/inventory?change_hours=1").get_json()["changes"]["mod:iron:0"]
+      == {"before": 700, "pct": -80.0})
+# ...and on the window passing another hourly point (13:10 - 1 h = 12:10: now the 12:05 point, still 700 for iron)
+INV_CLOCK[0] = at(15, 13, 10)
+_c = client.get("/inventory?change_hours=24").get_json()["changes"]
+check("B4 changes window moves with the clock (24 h before the first point: null)", _c["mod:iron:0"] is None, _c["mod:iron:0"])
+INV_CLOCK[0] = at(16, 10, 30)
+_c = client.get("/inventory?change_hours=24").get_json()["changes"]
+check("B4 ...24 h later the 10:00 point is in reach (before 1000)", _c["mod:iron:0"] == {"before": 1000, "pct": -86.0}, _c["mod:iron:0"])
+INV_CLOCK[0] = at(15, 12, 25)
+
+# plain_label: formatting codes are ignored by search and A-Z sort; the label itself is returned unchanged
+check("B4 plain_text strips codes; a label of only codes keeps no plain_label", inventory.plain_text("§5Purple §lThing§") == "Purple Thing"
+      and inventory.plain_text("§5") is None)
+upload_at(at(15, 12, 30), stock(**LATER) + [item("mod:purple", 3, label="§5Purple §lThing"),
+                                            item("mod:aard", 3, label="§aAardvark"), item("mod:banana", 3, label="Banana")])
+j = client.get("/inventory?search=purple thing").get_json()
+check("B4 search ignores formatting codes, label returned as sent", [i["label"] for i in j["items"]] == ["§5Purple §lThing"], j)
+j = client.get("/inventory?sort=label&page_size=3").get_json()
+check("B4 A-Z sort ignores formatting codes", [i["label"] for i in j["items"]] == ["§aAardvark", "Banana", "Edge"], j)
+with appmod.app.app_context():
+    appmod.InventoryItem.query.filter_by(name="mod:banana").update({"plain_label": None})
+    appmod.db.session.commit()
+j = client.get("/inventory?search=banana").get_json()
+check("B4 rows without plain_label (uploaded before B4) still found by label", [i["name"] for i in j["items"]] == ["mod:banana"], j)
+
+# /summary
+CLOCK[0] = at(15, 12, 31)
+post("/update-crafts", [cpu("Done Soon", 5), cpu("Alpha Craft", 9), cpu("Beta Craft", 9)])
+tick()
+post("/update-crafts", [cpu("Alpha Craft", 9), cpu("Beta Craft", 9)])
+with appmod.app.app_context():
+    _feed = appmod.db.session.get(models.FeedStatus, 1)
+    appmod.Crafts.query.filter_by(final_label="Alpha Craft", batch_id=_feed.last_craft_batch_id).update({"stuck_count": 7})
+    appmod.db.session.commit()
+j = summary()
+check("B4 /summary counts", j["counts"] == {"crafts_in_progress": 2, "stuck": 1, "completed_last_hour": 1, "drops": len(drops()["data"])}, j)
+check("B4 /summary freshness", j["crafts_updated_at"] == iso(CLOCK[0]) and j["inventory_updated_at"].startswith("2030-01-15T12:30")
+      and j["history_updated_at"].startswith("2030-01-15T12:05"), j)
+check("B4 /summary totals (distinct keys; in stock = above 0)", j["totals"] == {"items_in_stock": 4 + 1 + 3 + 20, "fluids_in_stock": 1,
+      "craftables": 0}, j["totals"])
+CLOCK[0] = CLOCK[0] + _td(minutes=5)
+j = summary()
+check("B4 /summary: craft feed over 70 s old -> nothing in progress", j["counts"]["crafts_in_progress"] == 0 and j["counts"]["stuck"] == 0, j)
+crafts_mod.utc_now_naive = _real_clock
+
+# settings
+os.environ["GTNH_TEST_F"] = "abc"
+check("B4 env_float: bad value -> default", common.env_float("GTNH_TEST_F", 0.25, 0.01, 1.0) == 0.25)
+os.environ["GTNH_TEST_F"] = "nan"
+check("B4 env_float: nan -> default", common.env_float("GTNH_TEST_F", 0.25, 0.01, 1.0) == 0.25)
+os.environ["GTNH_TEST_F"] = "5"
+check("B4 env_float: clamped to maximum", common.env_float("GTNH_TEST_F", 0.25, 0.01, 1.0) == 1.0)
+os.environ["GTNH_TEST_F"] = "0.4"
+check("B4 env_float: good value", common.env_float("GTNH_TEST_F", 0.25, 0.01, 1.0) == 0.4)
+del os.environ["GTNH_TEST_F"]
 inventory.utc_now_naive = _real_inv_clock
 reset_db()
 

@@ -2,6 +2,8 @@ from flask import request, jsonify, current_app
 import hmac
 from functools import wraps
 from datetime import datetime, UTC
+import math
+import os
 
 MAX_INT32 = 2**31 - 1 #Postgres Integer limit; ids, counts, seq, page must stay inside it
 MAX_INT64 = 2**63 - 1 #Postgres BigInteger limit; amounts (item counts, fluid mB)
@@ -44,6 +46,25 @@ def require_write_key(view):
 
 def error_reply(message, status_code, **extra):
     return jsonify({"status":"Error", "message":message, **extra}), status_code
+
+
+def env_int(name, default, minimum):
+    """Integer setting from the environment; a missing or bad value falls back to the default (never crashes the app)."""
+    try:
+        return max(minimum, int(os.getenv(name, default)))
+    except ValueError:
+        return default
+
+
+def env_float(name, default, minimum, maximum):
+    """Decimal setting from the environment, kept inside [minimum, maximum]; a missing or bad value gives the default."""
+    try:
+        value = float(os.getenv(name, default))
+    except ValueError:
+        return default
+    if not math.isfinite(value):
+        return default
+    return min(maximum, max(minimum, value))
 
 
 def utc_now_naive():

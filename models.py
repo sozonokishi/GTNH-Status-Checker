@@ -153,3 +153,6 @@ class InventoryItem(db.Model):
     #'item' or 'fluid' (fluid sizes are in mB). Added 2026-12-06; the live table got it with
     #ALTER TABLE inventory_items ADD COLUMN IF NOT EXISTS kind VARCHAR(8) NOT NULL DEFAULT 'item'
     kind = db.Column(db.String(8), nullable=False, default="item", server_default="item")
+    #label without Minecraft formatting codes (section sign + one character), for search and A-Z sort. Filled on upload
+    #since B4; the live column came with the B1 SQL (nullable TEXT). Reads fall back to label while it is null.
+    plain_label = db.Column(db.Text)

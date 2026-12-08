@@ -3,11 +3,10 @@ from sqlalchemy import delete, false
 from sqlalchemy.orm import selectinload
 from datetime import datetime, UTC, timedelta
 import json
-import os
 
 from extensions import db
 from models import Crafts, PendingItems, ActiveItems, FeedStatus, CompletedCraft, DEFAULT_BASE_ID, MAX_NAME_LEN
-from common import require_write_key, error_reply, to_int, boolean_mapper, int_arg, utc_now_naive, MAX_INT32, MAX_INT64
+from common import require_write_key, error_reply, to_int, boolean_mapper, int_arg, utc_now_naive, env_int, MAX_INT32, MAX_INT64
 
 crafts_bp = Blueprint("crafts", __name__)
 
@@ -15,14 +14,6 @@ CUTOFF_TIME = 14 #days: crafts and completed crafts
 CHAIN_GAP = timedelta(minutes=1, seconds=10) #two posts at most this far apart are consecutive (posts come every 60 s)
 BLOCKER_LOOKBACK = timedelta(hours=3) #how far back the "waiting on X" walk looks
 MAX_COMPLETED_HOURS = 24 * CUTOFF_TIME
-
-
-def env_int(name, default, minimum):
-    """Integer setting from the environment; a missing or bad value falls back to the default (never crashes the app)."""
-    try:
-        return max(minimum, int(os.getenv(name, default)))
-    except ValueError:
-        return default
 
 
 #Settings (Render environment variables)
@@ -229,6 +220,31 @@ def feed_fields(feed):
     }
 
 
+def latest_filters(feed):
+    """Filters for the crafts in progress right now (the latest post), shared by /get-crafts?latest=true and /summary."""
+    if feed is not None:
+        #exactly what the last post reported, if it is recent: nothing if it had no busy CPU or is over 70 s old
+        recent = feed.last_craft_post_at is not None and utc_now_naive() - feed.last_craft_post_at <= CHAIN_GAP
+        batch = feed.last_craft_batch_id if recent else None
+        #never compare with None: that becomes "batch_id IS NULL" and would match old rows without a batch
+        return [Crafts.batch_id == batch if batch is not None else false()]
+    #no post since this code was deployed: the old rule (newest batch, if within 70 s)
+    row = Crafts.query.order_by(Crafts.id.desc()).first()
+    if row is None:
+        return [false()]
+    return [Crafts.batch_id == row.batch_id, Crafts.created_time >= utc_now_naive().replace(tzinfo=UTC) - CHAIN_GAP]
+
+
+def craft_counts(feed):
+    """Counts for /summary: crafts in progress, how many are stuck, and crafts completed in the last hour."""
+    stuck_counts = [row[0] for row in db.session.query(Crafts.stuck_count).filter(*latest_filters(feed))]
+    completed = CompletedCraft.query.filter(CompletedCraft.base_id == DEFAULT_BASE_ID,
+                                            CompletedCraft.completed_at >= utc_now_naive() - timedelta(hours=1)).count()
+    return {"crafts_in_progress": len(stuck_counts),
+            "stuck": sum(1 for n in stuck_counts if (n or 0) >= STUCK_THRESHOLD),
+            "completed_last_hour": completed}
+
+
 @crafts_bp.route("/get-crafts", methods=["GET"])
 def get_crafts():
     #setting up possible filters
@@ -262,18 +278,7 @@ def get_crafts():
             return jsonify({"status":"Error", "message":"Parameter 'latest' must be one of ['true','1'] or ['false','0'] (case insensitive)."}), 400
 
         if isLatest:
-            if feed is not None:
-                #exactly what the last post reported, if it is recent: nothing if it had no busy CPU or is over 70 s old
-                recent = feed.last_craft_post_at is not None and utc_now_naive() - feed.last_craft_post_at <= CHAIN_GAP
-                batch = feed.last_craft_batch_id if recent else None
-                #never compare with None: that becomes "batch_id IS NULL" and would match old rows without a batch
-                filter_statements.append(Crafts.batch_id == batch if batch is not None else false())
-            else:
-                #no post since this code was deployed: the old rule (newest batch, if within 70 s)
-                row = Crafts.query.order_by(Crafts.id.desc()).first()
-                if row is not None:
-                    filter_statements.append(Crafts.batch_id == row.batch_id)
-                    filter_statements.append(Crafts.created_time >= now_utc - CHAIN_GAP)
+            filter_statements.extend(latest_filters(feed))
 
     crafts_query = Crafts.query.filter(*filter_statements).order_by(Crafts.created_time.desc(), Crafts.id.desc()).all()
 

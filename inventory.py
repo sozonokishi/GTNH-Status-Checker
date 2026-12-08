@@ -1,14 +1,16 @@
 from flask import Blueprint, request, jsonify, current_app
-from sqlalchemy import func, delete, insert
+from sqlalchemy import func, delete, insert, select
 from sqlalchemy.orm import aliased
 import hashlib
+import re
 from datetime import UTC, timedelta
 from time import perf_counter
 
 from extensions import db
 from models import (InventorySnapshot, InventoryItem, InventoryHistory, InventoryLastKnown, InventoryTotalsHistory,
                     DEFAULT_BASE_ID, MAX_NAME_LEN)
-from common import require_write_key, error_reply, to_int, to_small_id, boolean_mapper, utc_now_naive, read_json_object, int_arg
+from common import (require_write_key, error_reply, to_int, to_small_id, boolean_mapper, utc_now_naive, read_json_object, int_arg,
+                    env_int, env_float, MAX_INT64)
 
 inventory_bp = Blueprint("inventory", __name__)
 
@@ -23,6 +25,28 @@ MAX_PAGE_SIZE = 200
 ITEM_KINDS = ("item", "fluid")
 HISTORY_DAYS = 7 #design-v2 5b: hourly, changes only, kept 7 days
 HISTORY_MIN_RATIO = 0.9 #a commit whose in-stock count fell over 10% since the last one is not used as the hour's point
+CHANGE_HOURS = (1, 24, 168) #change windows offered by GET /inventory?change_hours=
+SPARKLINE_HOURS = 24 #each drop carries its last 24 hours of points
+MANY_KEYS = 500 #above this many keys, amounts at a past moment are read in one grouped pass instead of per key
+
+#Significant drop (design-v2 5b; owner 2026-12-08: compared on hourly points, not the live snapshot, so a short read can't
+#raise false alerts). Settings are Render environment variables.
+DROP_RATIO = env_float("DROP_ALERT_RATIO", 0.25, 0.01, 1.0)                   #a fall of at least this fraction...
+DROP_BASIS_POINTS = round(DROP_RATIO * 10000) #...compared in whole numbers, so amounts beyond float precision stay exact
+DROP_WINDOW_HOURS = min(env_int("DROP_ALERT_WINDOW_HOURS", 1, 1), 24 * HISTORY_DAYS) #...since the point at least this old
+DROP_MIN_ITEM = env_int("DROP_ALERT_MIN_ITEM", 64, 1)      #...from at least one stack (items)
+DROP_MIN_FLUID = env_int("DROP_ALERT_MIN_FLUID", 16000, 1) #...or 16 buckets (fluids, mB). Also the floor for /inventory changes.
+
+FORMAT_CODE = re.compile("§.?", re.S) #Minecraft formatting codes: the section sign and the character after it
+
+
+def plain_text(label):
+    """The label without formatting codes, for search and A-Z sort ("§5Infinity" -> "Infinity")."""
+    return FORMAT_CODE.sub("", label) or None #a label of only codes keeps its raw form (coalesce falls back to it)
+
+
+def min_size(kind):
+    return DROP_MIN_FLUID if kind == "fluid" else DROP_MIN_ITEM
 
 
 def make_item_key(name, damage, tag, kind="item"):
@@ -65,7 +89,8 @@ def clean_item(raw, seq):
     return {
         "base_id": DEFAULT_BASE_ID, "seq": seq,
         "item_key": make_item_key(name, damage, tag, kind),
-        "name": name, "damage": damage, "tag": tag, "label": label, "size": size, "craftable": craftable, "kind": kind,
+        "name": name, "damage": damage, "tag": tag, "label": label, "plain_label": plain_text(label), "size": size,
+        "craftable": craftable, "kind": kind,
     }, None
 
 
@@ -307,6 +332,72 @@ def inventory_commit():
     return jsonify(reply)
 
 
+#History reads (B4): amounts at a past moment, from the changes-only hourly points
+def in_parts(values, size=500):
+    values = list(values)
+    return [values[i:i + size] for i in range(0, len(values), size)]
+
+
+def known_rows(keys=None, changed_after=None):
+    """inventory_last_known rows (each key's amount at the latest hourly point), optionally only some keys,
+    or only keys whose amount changed after a moment."""
+    k = InventoryLastKnown
+    #plain rows, not ORM objects: this can be every key (~7k), and loading objects costs several times more
+    #`at`, not `t`: a SQLAlchemy Row's .t is its tuple form
+    query = db.session.query(k.item_key, k.label, k.kind, k.size, k.t.label("at")).filter(k.base_id == DEFAULT_BASE_ID)
+    if changed_after is not None:
+        query = query.filter(k.t > changed_after)
+    if keys is None:
+        return query.all()
+    if len(keys) > MANY_KEYS: #one pass and a filter here beats many IN (...) round trips
+        wanted = set(keys)
+        return [row for row in query if row.item_key in wanted]
+    return [row for part in in_parts(keys) for row in query.filter(k.item_key.in_(part))]
+
+
+def sizes_as_of(moment, known):
+    """{item_key: amount at `moment`} for the given last-known rows: the key's newest hourly point at or before it.
+    A key whose last change is at or before the moment still has that amount, so only keys that changed since are looked
+    up in inventory_history. A key with no point that early (newer than the moment, or history not that old) is left out."""
+    sizes, changed = {}, []
+    for row in known:
+        if row.at <= moment:
+            sizes[row.item_key] = row.size
+        else:
+            changed.append(row.item_key)
+    h, newer = InventoryHistory, aliased(InventoryHistory)
+    if len(changed) > MANY_KEYS:
+        #many keys (a 24 h or 7 d window touches most of them): one grouped pass over the history is far cheaper than
+        #thousands of per-key lookups (measured 2026-12-08: 7,300 keys, 8 days of points: ~0.9 s down to ~0.1 s)
+        wanted = set(changed)
+        newest = db.session.query(h.item_key.label("key"), func.max(h.t).label("t")).filter(
+            h.base_id == DEFAULT_BASE_ID, h.t <= moment).group_by(h.item_key).subquery()
+        for key, size in db.session.query(h.item_key, h.size).join(newest, (h.item_key == newest.c.key) & (h.t == newest.c.t))\
+                .filter(h.base_id == DEFAULT_BASE_ID):
+            if key in wanted:
+                sizes[key] = size
+        return sizes
+    for part in in_parts(changed):
+        newest_t = select(func.max(newer.t)).where(newer.base_id == h.base_id, newer.item_key == h.item_key,
+                                                   newer.t <= moment).correlate(h).scalar_subquery()
+        for key, size in db.session.query(h.item_key, h.size).filter(h.base_id == DEFAULT_BASE_ID, h.item_key.in_(part),
+                                                                       h.t == newest_t):
+            sizes[key] = size
+    return sizes
+
+
+def change_of(before, after, kind):
+    """{before, pct} or None when the earlier amount is unknown or below the drop minimum (the % would be noise)."""
+    if before is None or before < min_size(kind):
+        return None
+    return {"before": before, "pct": round((after - before) * 100 / before, 1)}
+
+
+def history_since():
+    first = db.session.query(func.min(InventoryTotalsHistory.t)).filter(InventoryTotalsHistory.base_id == DEFAULT_BASE_ID).scalar()
+    return iso_utc(first) if first is not None else None
+
+
 #Inventory reads (public)
 def list_inventory(only_craftable, include_empty_arg_allowed):
     page, err = int_arg("page", 1)
@@ -319,11 +410,19 @@ def list_inventory(only_craftable, include_empty_arg_allowed):
         return error_reply(f"'page' must be 1 to {MAX_PAGE} and 'page_size' must be 1 or more.", 400)
     page_size = min(page_size, MAX_PAGE_SIZE)
 
+    change_hours = request.args.get("change_hours")
+    if change_hours is not None:
+        if change_hours not in tuple(str(h) for h in CHANGE_HOURS):
+            return error_reply("Parameter 'change_hours' must be 1, 24 or 168.", 400)
+        change_hours = int(change_hours)
+
     sort = request.args.get("sort", "label")
-    if sort not in ("label", "size"):
-        return error_reply("Parameter 'sort' must be 'label' or 'size'.", 400)
-    #names read A-Z, amounts read biggest first, so each gets the natural default direction
-    order = request.args.get("order", "asc" if sort == "label" else "desc")
+    if sort not in ("label", "size", "change"):
+        return error_reply("Parameter 'sort' must be 'label', 'size' or 'change'.", 400)
+    if sort == "change" and change_hours is None:
+        return error_reply("Parameter 'sort=change' needs 'change_hours' (1, 24 or 168).", 400)
+    #names read A-Z, amounts read biggest first, changes read biggest fall first: each gets its natural default direction
+    order = request.args.get("order", "desc" if sort == "size" else "asc")
     if order not in ("asc", "desc"):
         return error_reply("Parameter 'order' must be 'asc' or 'desc'.", 400)
 
@@ -355,27 +454,76 @@ def list_inventory(only_craftable, include_empty_arg_allowed):
     if kind is not None:
         filters.append(InventoryItem.kind == kind)
 
+    display_label = func.coalesce(InventoryItem.plain_label, InventoryItem.label)
     search = (request.args.get("search") or "").strip()
     if search:
         #escape LIKE wildcards so searching for "50%" or "a_b" matches literally. '!' is the escape character
         #because a backslash is treated differently by different database settings.
         escaped = search.replace("!", "!!").replace("%", "!%").replace("_", "!_")
         pattern = f"%{escaped}%"
-        filters.append(InventoryItem.label.ilike(pattern, escape="!") | InventoryItem.name.ilike(pattern, escape="!"))
-
-    sort_column = func.lower(InventoryItem.label) if sort == "label" else InventoryItem.size
-    direction = sort_column.desc() if order == "desc" else sort_column.asc()
+        #formatting codes are ignored ("\u00a75Infinity" is found by "infinity"); rows from before B4 have no plain_label yet
+        filters.append(display_label.ilike(pattern, escape="!") | InventoryItem.name.ilike(pattern, escape="!"))
 
     query = InventoryItem.query.filter(*filters)
     reply["total"] = query.count()
-    #id as the last sort key keeps paging stable when labels or sizes repeat
-    rows = query.order_by(direction, InventoryItem.id).offset((page - 1) * page_size).limit(page_size).all()
+    offset = (page - 1) * page_size
+    changes = None
+    if sort == "change":
+        #every matching row needs its change before one page can be cut, so this sorts in Python (a few thousand rows)
+        listed = query.with_entities(InventoryItem.id, InventoryItem.item_key, InventoryItem.kind).all()
+        changes = snapshot_changes(current.id, change_hours)
+        def change_sort_key(row):
+            change = changes[row.item_key]
+            if change is None:
+                return (1, 0, row.id) #no comparable change: always last, whatever the order
+            return (0, change["pct"] if order == "asc" else -change["pct"], row.id)
+        page_ids = [row.id for row in sorted(listed, key=change_sort_key)[offset:offset + page_size]]
+        by_id = {row.id: row for row in InventoryItem.query.filter(InventoryItem.id.in_(page_ids))} if page_ids else {}
+        rows = [by_id[i] for i in page_ids]
+    else:
+        sort_column = func.lower(display_label) if sort == "label" else InventoryItem.size
+        direction = sort_column.desc() if order == "desc" else sort_column.asc()
+        #id as the last sort key keeps paging stable when labels or sizes repeat
+        rows = query.order_by(direction, InventoryItem.id).offset(offset).limit(page_size).all()
     reply["items"] = [
         {"item_key": r.item_key, "name": r.name, "damage": r.damage, "label": r.label, "size": r.size, "craftable": r.craftable,
          "kind": r.kind}
         for r in rows
     ]
+    if change_hours is not None:
+        if changes is None:
+            changes = snapshot_changes(current.id, change_hours)
+        reply["change_hours"] = change_hours
+        reply["history_since"] = history_since() #changes can't reach back before the first hourly point
+        reply["changes"] = {r.item_key: changes[r.item_key] for r in rows}
     return jsonify(reply)
+
+
+#hours -> ((snapshot id, hourly point used), {item_key: change}); each value replaced in one assignment
+_changes_cache = {}
+
+
+def snapshot_changes(snapshot_id, hours):
+    """{item_key: {before, pct} or None} for every key in the snapshot: its live amount (summed over its rows) against its
+    amount at the newest hourly point at least `hours` old (so effectively hours to hours+1 ago).
+    Cached until a new snapshot is committed (~5 min) or the window moves past another hourly point, so a public reader
+    can't make every request redo the full pass (review 2026-12-08)."""
+    point = db.session.query(func.max(InventoryTotalsHistory.t)).filter(
+        InventoryTotalsHistory.base_id == DEFAULT_BASE_ID, InventoryTotalsHistory.t <= utc_now_naive() - timedelta(hours=hours)).scalar()
+    cache_key = (snapshot_id, point)
+    entry = _changes_cache.get(hours)
+    if entry is not None and entry[0] == cache_key:
+        return entry[1]
+    kinds, now_amounts = {}, {}
+    for key, kind, size in db.session.query(InventoryItem.item_key, InventoryItem.kind, InventoryItem.size).filter(
+            InventoryItem.snapshot_id == snapshot_id):
+        kinds[key] = kind
+        now_amounts[key] = min(now_amounts.get(key, 0) + size, MAX_INT64)
+    #every history row sits at an hourly point, so the amount at `point` is the amount `hours` ago
+    before = sizes_as_of(point, known_rows()) if point is not None else {}
+    changes = {key: change_of(before.get(key), now_amounts[key], kind) for key, kind in kinds.items()}
+    _changes_cache[hours] = (cache_key, changes)
+    return changes
 
 
 @inventory_bp.route("/inventory", methods=["GET"])
@@ -433,3 +581,70 @@ def get_totals_history():
     return jsonify({"status": "Success", "days": days, "points": [
         {"t": iso_utc(r.t), "items_in_stock": r.items_in_stock, "fluids_in_stock": r.fluids_in_stock, "craftables": r.craftables}
         for r in rows]})
+
+
+#One tuple (key, value), replaced in a single assignment: a reader on another thread never pairs a new key with an old value
+_drops_cache = {"entry": None}
+
+
+def latest_totals():
+    return InventoryTotalsHistory.query.filter_by(base_id=DEFAULT_BASE_ID).order_by(InventoryTotalsHistory.t.desc()).first()
+
+
+def compute_drops():
+    """Significant drops (design-v2 5b), on hourly points only: each key's amount at the latest hourly point against its
+    amount at the newest point at least DROP_WINDOW_HOURS older. Returns (before_at, after_at, drops).
+    The answer only changes when a new hourly point lands, so it is cached per pair of points (per worker process)."""
+    latest = latest_totals()
+    if latest is None:
+        return None, None, []
+    ref = InventoryTotalsHistory.query.filter(InventoryTotalsHistory.base_id == DEFAULT_BASE_ID,
+                                              InventoryTotalsHistory.t <= latest.t - timedelta(hours=DROP_WINDOW_HOURS))\
+        .order_by(InventoryTotalsHistory.t.desc()).first()
+    if ref is None:
+        return None, iso_utc(latest.t), [] #history not old enough yet
+    cache_key = (latest.id, latest.t, ref.id, ref.t)
+    entry = _drops_cache["entry"]
+    if entry is not None and entry[0] == cache_key:
+        return entry[1]
+
+    #inventory_last_known holds every key's amount at the latest point; only keys that changed since ref can have dropped
+    changed = known_rows(changed_after=ref.t)
+    before = sizes_as_of(ref.t, changed)
+    dropped = []
+    for row in changed:
+        was = before.get(row.item_key)
+        if was is None or was < min_size(row.kind) or row.size * 10000 > was * (10000 - DROP_BASIS_POINTS):
+            continue
+        dropped.append(row)
+
+    #each drop's last 24 hours of points (same shape as /inventory/history), so the page needs one request
+    since = latest.t - timedelta(hours=SPARKLINE_HOURS)
+    start = sizes_as_of(since, dropped)
+    points = {row.item_key: ([{"t": iso_utc(since), "size": start[row.item_key]}] if row.item_key in start else [])
+              for row in dropped}
+    for part in in_parts(points):
+        for key, t, size in db.session.query(InventoryHistory.item_key, InventoryHistory.t, InventoryHistory.size).filter(
+                InventoryHistory.base_id == DEFAULT_BASE_ID, InventoryHistory.item_key.in_(part),
+                InventoryHistory.t > since).order_by(InventoryHistory.t):
+            points[key].append({"t": iso_utc(t), "size": size})
+
+    drops = [{"item_key": row.item_key, "label": row.label, "kind": row.kind, "before": before[row.item_key],
+              "after": row.size, "pct_change": round((row.size - before[row.item_key]) * 100 / before[row.item_key], 1),
+              "before_at": iso_utc(ref.t), "after_at": iso_utc(latest.t), "points": points[row.item_key]}
+             for row in dropped]
+    drops.sort(key=lambda d: (d["pct_change"], d["label"].lower(), d["item_key"])) #biggest fall first
+    value = (iso_utc(ref.t), iso_utc(latest.t), drops)
+    #an hourly point that landed while this ran may be mixed into the answer: serve it, but don't cache it under the old key
+    still_latest = latest_totals()
+    if still_latest is not None and still_latest.id == latest.id:
+        _drops_cache["entry"] = (cache_key, value)
+    return value
+
+
+@inventory_bp.route("/inventory/drops", methods=["GET"])
+def get_drops():
+    before_at, after_at, drops = compute_drops()
+    return jsonify({"status": "Success", "ratio": DROP_RATIO, "window_hours": DROP_WINDOW_HOURS,
+                    "min_item": DROP_MIN_ITEM, "min_fluid": DROP_MIN_FLUID,
+                    "before_at": before_at, "after_at": after_at, "data": drops})
