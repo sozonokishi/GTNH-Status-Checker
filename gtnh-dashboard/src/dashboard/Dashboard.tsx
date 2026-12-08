@@ -26,6 +26,14 @@ import Icon from './StatusIcon'
 import Sparkline from './Sparkline'
 import { InfoTip, Tip } from './Tip'
 
+const ENDED_EXPLAIN = (
+  <>
+    The game can't say whether a craft finished or was cancelled. "Left" is how much of the output was still to make the last
+    time it was seen (up to a minute before it vanished). 0 or small: most likely finished. Large: it either made a big chunk
+    in its last minute, or was cancelled.
+  </>
+)
+
 const STALE_AFTER_MS = 3 * 60_000
 const INV_STALE_AFTER_MS = 15 * 60_000
 const CYAN = '#22d3ee'
@@ -457,22 +465,40 @@ function Highlights({
         <div className="panel hl done">
           <h2>
             <Icon name="stop" /> Ended in the last hour <span className="count">{done.length}</span>
-            <InfoTip>Finished or cancelled - the game can't tell which.</InfoTip>
+            <InfoTip>{ENDED_EXPLAIN}</InfoTip>
           </h2>
           <ul className={listCls('done')}>
-            {shown('done', done).map((c, i) => (
-              <li key={`${c.output_label}|${c.completed_at}|${i}`} className="hl-row">
-                <Slot itemKey={keyOf(c, c.output_label)} label={c.output_label} size={c.last_remaining_size} px={32} note="Still to make when last seen" noAmount />
-                <div className="hl-text">
-                  <span className="name" title={plain(c.output_label)}>
-                    <McText text={c.output_label} />
-                  </span>
-                  <span className="sub2">
-                    Ended {ago(now - Date.parse(c.completed_at))} · {compact(c.last_remaining_size)} still to make when last seen
-                  </span>
-                </div>
-              </li>
-            ))}
+            {shown('done', done).map((c, i) => {
+              const left = c.last_remaining_size
+              return (
+                <li key={`${c.output_label}|${c.completed_at}|${i}`} className="hl-row ended-row">
+                  <Slot itemKey={keyOf(c, c.output_label)} label={c.output_label} size={left} px={32} note={left < 0 ? 'Invalid amount reported by the game' : 'Still to make when last seen'} noAmount />
+                  <div className="hl-text">
+                    <div className="ended-top">
+                      <span className="name" title={plain(c.output_label)}>
+                        <McText text={c.output_label} />
+                      </span>
+                      <span className="ended-ago">{ago(now - Date.parse(c.completed_at))}</span>
+                    </div>
+                    <span>
+                      <Tip
+                        className={'ended-badge ' + (left < 0 ? 'unknown' : left === 0 ? 'zero' : 'some')}
+                        align="start"
+                        tip={
+                          left < 0
+                            ? `The game reported an invalid amount (${exact(left, 'item')}).`
+                            : left === 0
+                              ? 'Nothing was left, so it most likely finished.'
+                              : `${exact(left, 'item')} left when last seen, up to a minute before it vanished.`
+                        }
+                      >
+                        {left < 0 ? 'amount unknown' : left === 0 ? 'nothing left' : `${compact(left)} left`}
+                      </Tip>
+                    </span>
+                  </div>
+                </li>
+              )
+            })}
           </ul>
           {more('done', done.length)}
         </div>

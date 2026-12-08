@@ -203,6 +203,15 @@ ul { list-style: none; }
 button.hl-row:hover { background: rgba(255, 255, 255, 0.04); }
 .hl-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 .hl-text .name { overflow-wrap: anywhere; font-weight: 600; }
+.ended-row .hl-text { gap: 3px; }
+.ended-top { display: flex; gap: 8px; align-items: baseline; }
+.ended-top .name { flex: 1; min-width: 0; }
+.ended-ago { flex: none; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.ended-badge { display: inline-block; padding: 0 6px; font-size: 12px; line-height: 18px; border: 1px solid; white-space: nowrap; }
+.ended-badge.some { color: var(--warn); border-color: rgb(251 191 36 / 0.4); background: rgb(251 191 36 / 0.1); }
+.ended-badge.zero { color: var(--good); border-color: rgb(74 222 128 / 0.35); background: rgb(74 222 128 / 0.08); }
+.ended-badge.unknown { color: var(--muted); border-color: var(--line); background: transparent; }
+@media (max-width: 640px) { .ended-badge > .tip-box { max-width: calc(100vw - 110px); } }
 .pct { font-family: var(--font-pixel); font-weight: 700; white-space: nowrap; color: var(--bad); }
 .pct.warn { color: var(--warn); }
 .hl-row.boxed { padding: 7px 10px; }
