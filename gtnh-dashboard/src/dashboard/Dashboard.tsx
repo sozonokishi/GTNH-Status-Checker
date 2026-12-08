@@ -755,7 +755,7 @@ function ChangeCell({ c, kind, hours }: { c: Change | null; kind: Kind; hours: C
 // A page is whole rows: as many columns as fit the width, and as many rows as fit the window
 // below the grid (at least 4). Re-measured when the window or the grid changes size.
 const ROW_GAP = 2
-const MAX_PAGE_SIZE = 200 // the server's cap
+const MAX_PAGE_SIZE = 1000 // the server's cap
 // Also used for the list view: on a table body, "columns" comes out as 1 and a row is a table row.
 function useFitGrid() {
   const gridRef = useRef<HTMLElement>(null)

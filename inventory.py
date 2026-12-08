@@ -19,7 +19,7 @@ MAX_CHUNK_ITEMS = 1000
 MAX_TAG_LEN = 100000
 MAX_PAGE = 100000
 DROP_GUARD_RATIO = 0.5 #refuse a commit whose in-stock count fell below this fraction of the current one
-MAX_PAGE_SIZE = 200
+MAX_PAGE_SIZE = 1000
 
 
 ITEM_KINDS = ("item", "fluid")
