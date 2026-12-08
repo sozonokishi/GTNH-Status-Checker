@@ -207,7 +207,17 @@ export default function Dashboard() {
         )}
 
         {page === 'dashboard' && (
-          <>
+          <div className="dash-stack">
+            <Watched
+              crafts={crafts}
+              completed={completed}
+              threshold={threshold}
+              now={now}
+              inventoryTick={summary.data?.inventory_updated_at ?? null}
+              itemsNote={invStale && invAt !== null ? <LastKnown at={invAt} now={now} feed="inventory" /> : null}
+              craftsNote={craftsStale && craftsAt !== null ? <LastKnown at={craftsAt} now={now} feed="craft" /> : null}
+              onItem={openItem}
+            />
             <Highlights
               crafts={crafts}
               completed={completed}
@@ -220,17 +230,7 @@ export default function Dashboard() {
               invStale={invStale}
               onItem={openItem}
             />
-            <Watched
-              crafts={crafts}
-              completed={completed}
-              threshold={threshold}
-              now={now}
-              inventoryTick={summary.data?.inventory_updated_at ?? null}
-              itemsNote={invStale && invAt !== null ? <LastKnown at={invAt} now={now} feed="inventory" /> : null}
-              craftsNote={craftsStale && craftsAt !== null ? <LastKnown at={craftsAt} now={now} feed="craft" /> : null}
-              onItem={openItem}
-            />
-          </>
+          </div>
         )}
 
         {page === 'crafts' && <Crafts crafts={crafts} threshold={threshold} expanded={expanded} setExpanded={setExpanded} />}

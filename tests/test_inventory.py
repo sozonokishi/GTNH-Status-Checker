@@ -1411,5 +1411,139 @@ check("Q GET errors unchanged", client.get("/inventory?page=x").get_json()["mess
 check("Q GET /craftables unchanged", client.get("/craftables").status_code == 200)
 reset_db()
 
+# ---------------------------------------------------------------- POST /inventory/query sparkline (Watched panel, 2026-12-08)
+def sp(body, **kw):
+    return q({"sparkline": True, **body}, **kw)
+
+
+def wipe_history():
+    reset_db()
+    with appmod.app.app_context():
+        for _m in (models.InventoryHistory, models.InventoryLastKnown, models.InventoryTotalsHistory):
+            appmod.db.session.query(_m).delete()
+        appmod.db.session.commit()
+
+
+def sp_rows(a, b):
+    return [item("sp:a", a, label="Spark A"), item("sp:b", b, label="Spark B")] + [item(f"sp:pad{i}", 5) for i in range(20)]
+
+
+wipe_history()
+j = sp({"keys": ["sp:a:0", "sp:nohist:0"]}).get_json()
+check("SP no snapshot, no history: every key -> [], points_until null", j.get("points") == {"sp:a:0": [], "sp:nohist:0": []}
+      and j.get("points_until") is None and j["items"] == [], j)
+
+inventory.utc_now_naive = lambda: INV_CLOCK[0]
+upload_at(at(18, 8, 0), sp_rows(500, 50))
+upload_at(at(20, 10, 0), sp_rows(100, 50))
+upload_at(at(20, 11, 5), sp_rows(80, 50))
+upload_at(at(20, 12, 5), sp_rows(80, 60))
+INV_CLOCK[0] = at(20, 12, 10)
+SPK = ["sp:a:0", "sp:b:0", "sp:nohist:0", "sp:a:0"] #duplicate key, one key with no history
+j = sp({"keys": SPK}).get_json()
+tp = {k: [(p["t"][:16], p["size"]) for p in v] for k, v in j["points"].items()}
+check("SP points: start point at the window start, then changes only, ordered; no history -> []",
+      tp == {"sp:a:0": [("2030-01-19T12:05", 500), ("2030-01-20T10:00", 100), ("2030-01-20T11:05", 80)],
+             "sp:b:0": [("2030-01-19T12:05", 50), ("2030-01-20T12:05", 60)], "sp:nohist:0": []}, tp)
+check("SP every requested key once, in request order; points_until = latest hourly point",
+      list(j["points"]) == ["sp:a:0", "sp:b:0", "sp:nohist:0"] and j["points_until"].startswith("2030-01-20T12:05"), (list(j["points"]), j["points_until"]))
+check("SP the usual fields are unchanged next to the new ones", j["total"] == 2 and j["missing"] == ["sp:nohist:0"]
+      and sorted(keys_of(j)) == ["sp:a:0", "sp:b:0"], j)
+j = sp({"keys": ["sp:a:0", "sp:b:0"], "page_size": 1, "sort": "size", "kind": "fluid"}).get_json()
+check("SP points cover every requested key even when paged out or filtered out", j["items"] == [] and set(j["points"]) == {"sp:a:0", "sp:b:0"}
+      and len(j["points"]["sp:a:0"]) == 3, j)
+j = sp({"keys": ["sp:a:0", "sp:b:0"], "page_size": 1, "page": 2}).get_json()
+check("SP page 2 leaves the points out", "points" not in j and "points_until" not in j and len(j["items"]) == 1, j)
+check("SP sparkline false/null/absent: no points field", all("points" not in q({"keys": ["sp:a:0"], **extra}).get_json()
+      for extra in ({}, {"sparkline": False}, {"sparkline": None})))
+check("SP GET /inventory has no points field", "points" not in client.get("/inventory").get_json())
+check("SP empty keys list: points {} and points_until", sp({"keys": []}).get_json()["points"] == {}
+      and sp({"keys": []}).get_json()["points_until"].startswith("2030-01-20T12:05"))
+inventory._sparkline_cache["entries"] = {}
+_one = sp({"keys": SPK}).get_json()["points"]
+inventory._sparkline_cache["entries"] = {} #else the second call is a cache hit and compares nothing
+_saved_many = inventory.SPARKLINE_MANY_KEYS
+inventory.SPARKLINE_MANY_KEYS = 0
+_many = sp({"keys": SPK}).get_json()["points"]
+inventory.SPARKLINE_MANY_KEYS = _saved_many
+inventory._sparkline_cache["entries"] = {}
+check("SP many-keys path gives the same points", _many == _one and len(_one["sp:a:0"]) == 3, _many)
+check("SP 500 keys accepted", len(sp({"keys": [f"sp:k{n}:0" for n in range(500)]}).get_json()["points"]) == 500)
+bad("sparkline without keys", {"sparkline": True}, "needs 'keys'")
+bad("sparkline true with keys null", {"sparkline": True, "keys": None}, "needs 'keys'")
+for _v in ("true", 1, 0, "yes", [], {}, 1.5):
+    bad(f"sparkline not a bool ({_v!r})", {"keys": ["a"], "sparkline": _v}, "'sparkline' must be true or false")
+bad("sparkline not a bool, no keys", {"sparkline": "true"}, "'sparkline' must be")
+# a key first stocked inside the window starts at 0 when the history reaches back past the window start
+inventory._sparkline_cache["entries"] = {}
+upload_at(at(20, 13, 5), sp_rows(80, 60) + [item("sp:new", 777, label="Spark New")])
+INV_CLOCK[0] = at(20, 13, 10)
+j = sp({"keys": ["sp:new:0", "sp:nohist:0"]}).get_json()
+tp = {k: [(p["t"][:16], p["size"]) for p in v] for k, v in j["points"].items()}
+check("SP key first seen in the window: 0 at the window start, then its first amount; no history at all stays []",
+      tp == {"sp:new:0": [("2030-01-19T13:05", 0), ("2030-01-20T13:05", 777)], "sp:nohist:0": []}, tp)
+upload_at(at(20, 14, 5), sp_rows(80, 60) + [item("sp:new", 777, label="Spark New"), item("sp:edge", 40, label="Edge")])
+upload_at(at(21, 14, 5), sp_rows(80, 60) + [item("sp:new", 777, label="Spark New"), item("sp:edge", 45, label="Edge")])
+INV_CLOCK[0] = at(21, 14, 10)
+j = sp({"keys": ["sp:edge:0", "sp:new:0"]}).get_json()
+tp = {k: [(p["t"][:16], p["size"]) for p in v] for k, v in j["points"].items()}
+check("SP a point exactly at the window start is the start point (no extra 0, no duplicate); a flat key keeps its one start point",
+      tp == {"sp:edge:0": [("2030-01-20T14:05", 40), ("2030-01-21T14:05", 45)], "sp:new:0": [("2030-01-20T14:05", 777)]}, tp)
+
+# cache: same key set (any order) and same latest point -> no new lookups; a new hourly point -> recomputed
+_calls = [0]
+_real_sizes = inventory.sizes_as_of
+inventory.sizes_as_of = lambda *a, **kw: (_calls.__setitem__(0, _calls[0] + 1), _real_sizes(*a, **kw))[1]
+inventory._sparkline_cache["entries"] = {}
+_a = sp({"keys": ["sp:edge:0", "sp:new:0"]}).get_json()
+_b = sp({"keys": ["sp:new:0", "sp:edge:0"]}).get_json()
+check("SP cached per key set: second call (keys reordered) does no lookups, same points",
+      _calls[0] == 1 and _b["points"] == _a["points"], _calls)
+upload_at(at(21, 15, 5), sp_rows(80, 60) + [item("sp:new", 777, label="Spark New"), item("sp:edge", 50, label="Edge")])
+_c = sp({"keys": ["sp:edge:0", "sp:new:0"]}).get_json()
+check("SP a new hourly point invalidates the cache", _calls[0] == 2 and _c["points"]["sp:edge:0"][-1]["size"] == 50, _c)
+for _n in range(12):
+    sp({"keys": [f"sp:x{_n}:0"]})
+check("SP cache stays bounded", len(inventory._sparkline_cache["entries"]) <= inventory.SPARKLINE_CACHE_SETS, len(inventory._sparkline_cache["entries"]))
+inventory.sizes_as_of = _real_sizes
+
+# a history younger than the window: the amount before the first point is unknown, so no 0 is invented
+wipe_history()
+inventory._sparkline_cache["entries"] = {}
+upload_at(at(20, 10, 0), sp_rows(100, 50))
+upload_at(at(20, 11, 5), sp_rows(80, 50) + [item("sp:new", 7, label="Spark New")])
+INV_CLOCK[0] = at(20, 11, 10)
+j = sp({"keys": ["sp:a:0", "sp:new:0"]}).get_json()
+tp = {k: [(p["t"][:16], p["size"]) for p in v] for k, v in j["points"].items()}
+check("SP history younger than 24 h: no invented 0 start, no start point at all",
+      tp == {"sp:a:0": [("2030-01-20T10:00", 100), ("2030-01-20T11:05", 80)], "sp:new:0": [("2030-01-20T11:05", 7)]}, tp)
+
+# 500 keys that all have history, all changed inside the window: grouped path, same answer as the per-key path
+wipe_history()
+inventory._sparkline_cache["entries"] = {}
+def many_rows(add):
+    return [item(f"sp:m{n:03d}", 100 + n + add, label=f"M {n:03d}") for n in range(500)] + [item(f"sp:pad{i}", 5) for i in range(20)]
+for _when, _add in ((at(18, 8, 0), 0), (at(20, 10, 0), 1), (at(20, 11, 5), 2)):
+    INV_CLOCK[0] = _when
+    _r = upload(many_rows(_add), chunk_size=200)
+    assert _r.status_code == 200, _r.get_json()
+INV_CLOCK[0] = at(20, 11, 10)
+MK = [f"sp:m{n:03d}:0" for n in range(500)]
+_t0 = datetime.datetime.now()
+j = sp({"keys": MK, "page_size": 1000}).get_json()
+_secs = (datetime.datetime.now() - _t0).total_seconds()
+want = {f"sp:m{n:03d}:0": [("2030-01-19T11:05", 100 + n), ("2030-01-20T10:00", 101 + n), ("2030-01-20T11:05", 102 + n)] for n in range(500)}
+got = {k: [(p["t"][:16], p["size"]) for p in v] for k, v in j["points"].items()}
+check(f"SP 500 keys with history: every key has its 3 points ({_secs:.2f} s on this database)", got == want and len(j["items"]) == 500, len(got))
+inventory._sparkline_cache["entries"] = {}
+_old = inventory.SPARKLINE_MANY_KEYS
+inventory.SPARKLINE_MANY_KEYS = 10 ** 6 #force the per-key path
+_slow = sp({"keys": MK}).get_json()["points"]
+inventory.SPARKLINE_MANY_KEYS = _old
+check("SP 500 keys: per-key path gives the same points as the grouped path", _slow == j["points"])
+inventory._sparkline_cache["entries"] = {}
+inventory.utc_now_naive = _real_inv_clock
+reset_db()
+
 print("\nFAILURES:", failures if failures else "none")
 sys.exit(1 if failures else 0)

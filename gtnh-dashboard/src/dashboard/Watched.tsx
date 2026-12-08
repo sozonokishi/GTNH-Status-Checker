@@ -11,6 +11,8 @@ import { refocusSibling } from './focus'
 import { keyOf, usePrefs } from './prefs'
 import type { PrefEntry } from './prefs'
 import Slot from './Slot'
+import Sparkline from './Sparkline'
+import { InfoTip } from './Tip'
 import type { Change, CompletedCraftsResponse, CraftsResponse, InventoryRow, ItemRef } from './types'
 
 const FIVE_MIN = 5 * 60_000
@@ -52,7 +54,7 @@ export default function Watched({
   // One request per 500 favourites. Refetched when the list changes, when a new inventory report arrives, and every 5 minutes.
   const inv = usePollWith(
     keys.length ? `watched|${inventoryTick ?? ''}|${keys.join('\n')}` : null,
-    (signal) => queryByKeys({ sort: 'label', order: 'asc', change_hours: 24, include_empty: true, page: 1, page_size: 1000 }, keys, signal),
+    (signal) => queryByKeys({ sort: 'label', order: 'asc', change_hours: 24, include_empty: true, page: 1, page_size: 1000, sparkline: true }, keys, signal),
     FIVE_MIN,
   )
   const merged = inv.data ? mergeChunks(inv.data, 'label', 'asc') : null
@@ -63,6 +65,8 @@ export default function Watched({
     if (have) rowOf.set(r.item_key, { ...have, size: have.size + r.size })
     else rowOf.set(r.item_key, r)
   })
+  // Once the server sends sparkline data at all, rows without any keep the same gap so the badges line up.
+  const sparkSlot = !!merged?.points_until
   const missing = new Set(merged?.missing ?? [])
   const craftRows = crafts.data?.data ?? []
 
@@ -99,9 +103,12 @@ export default function Watched({
       </header>
       <div className="panel watched">
         {none ? (
-          <p className="empty">
-            Nothing watched yet. To follow an item, open it (click it in Inventory or Drops) and press <b>Favourite</b>. To follow a craft, open it on the Crafts page (or in Stuck) and press <b>Favourite</b>.
-            Favourites stay on top of their lists, and show up here.
+          <p className="empty compact">
+            Nothing watched yet — favourite an item or craft to follow it here.
+            <InfoTip>
+              To follow an item, open it (click it in Inventory or Drops) and press <b>Favourite</b>. To follow a craft, open it on the Crafts page (or in Stuck) and press <b>Favourite</b>.
+              Favourites stay on top of their lists, and show up here.
+            </InfoTip>
           </p>
         ) : (
           <>
@@ -128,6 +135,8 @@ export default function Watched({
                   const mine = craftRows.filter((c) => keyOf(c, c.output_label) === e.key)
                   const jam = mine.some((c) => c.stuck_count >= threshold)
                   const size = r?.size ?? 0
+                  const pts = merged?.points[e.key]
+                  const until = merged?.points_until ? Date.parse(merged.points_until) : NaN
                   return (
                     <li key={e.key} className={'watch-row' + (jam ? ' jam' : '')}>
                       <button
@@ -152,6 +161,11 @@ export default function Watched({
                             )}
                           </span>
                         </span>
+                        {pts && pts.length > 0 && !Number.isNaN(until) ? (
+                          <Sparkline points={pts} endT={until} label={`Last 24 hours of ${plain(label)}`} />
+                        ) : (
+                          sparkSlot && <span className="spark-empty" aria-hidden="true" />
+                        )}
                         <span className="badges">
                           {mine.length > 0 && <span className={'wbadge ' + (jam ? 'bad' : 'good')}>{jam ? 'stuck' : 'crafting'}</span>}
                           {state && <span className={'wbadge ' + state.cls}>{state.text}</span>}

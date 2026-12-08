@@ -2,7 +2,7 @@
 import { postJson } from './api'
 import { MAX_KEYS } from './prefs'
 import { plain } from './mcText'
-import type { InventoryQueryBody, InventoryResponse, InventoryRow } from './types'
+import type { HistoryPoint, InventoryQueryBody, InventoryResponse, InventoryRow } from './types'
 
 export function chunk<T>(list: T[], n: number): T[][] {
   const out: T[][] = []
@@ -33,6 +33,8 @@ export interface Merged {
   updated_at: string | null
   history_since: string | null
   total: number
+  points: Record<string, HistoryPoint[]>
+  points_until: string | null
 }
 
 // Joins the answers of several chunks. One chunk keeps the server's order; several are re-sorted here the same way
@@ -59,5 +61,7 @@ export function mergeChunks(rs: InventoryResponse[], sort: 'label' | 'size' | 'c
     updated_at: rs[0]?.updated_at ?? null,
     history_since: rs[0]?.history_since ?? null,
     total: items.length,
+    points: Object.assign({}, ...rs.map((r) => r.points ?? {})) as Merged['points'],
+    points_until: rs[0]?.points_until ?? null,
   }
 }

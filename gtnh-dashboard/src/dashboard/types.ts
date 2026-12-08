@@ -129,6 +129,10 @@ export interface InventoryResponse {
   changes?: Record<string, Change | null>
   // POST /inventory/query with `keys` only: the keys that have no row at all in the current snapshot
   missing?: string[]
+  // POST /inventory/query with `sparkline: true` and `keys`, page 1 only: the last 24h per requested key (same shape as Drop.points),
+  // and the time of the latest hourly point. Older servers ignore the flag and send neither.
+  points?: Record<string, HistoryPoint[]>
+  points_until?: string | null
 }
 
 // POST /inventory/query body: the GET /inventory parameters as JSON, plus two key lists.
@@ -145,6 +149,7 @@ export interface InventoryQueryBody {
   search?: string
   keys?: string[]
   exclude?: string[]
+  sparkline?: boolean // only with keys
 }
 
 // GET /summary: everything the top of the page needs in one cheap call

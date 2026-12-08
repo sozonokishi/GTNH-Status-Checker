@@ -357,10 +357,11 @@ def known_rows(keys=None, changed_after=None):
     return [row for part in in_parts(keys) for row in query.filter(k.item_key.in_(part))]
 
 
-def sizes_as_of(moment, known):
+def sizes_as_of(moment, known, many=None):
     """{item_key: amount at `moment`} for the given last-known rows: the key's newest hourly point at or before it.
     A key whose last change is at or before the moment still has that amount, so only keys that changed since are looked
-    up in inventory_history. A key with no point that early (newer than the moment, or history not that old) is left out."""
+    up in inventory_history. A key with no point that early (newer than the moment, or history not that old) is left out.
+    `many`: the count of changed keys from which the single grouped pass is used (default MANY_KEYS)."""
     sizes, changed = {}, []
     for row in known:
         if row.at <= moment:
@@ -368,7 +369,7 @@ def sizes_as_of(moment, known):
         else:
             changed.append(row.item_key)
     h, newer = InventoryHistory, aliased(InventoryHistory)
-    if len(changed) > MANY_KEYS:
+    if len(changed) > (MANY_KEYS if many is None else many):
         #many keys (a 24 h or 7 d window touches most of them): one grouped pass over the history is far cheaper than
         #thousands of per-key lookups (measured 2026-12-08: 7,300 keys, 8 days of points: ~0.9 s down to ~0.1 s)
         wanted = set(changed)
@@ -417,11 +418,61 @@ def params_int(params, name, default):
         return None, error_reply(f"Parameter '{name}' must be an integer.", 400)
 
 
-def list_inventory(params, only_craftable, include_empty_arg_allowed, keys=None, exclude=None):
+SPARKLINE_MANY_KEYS = 100 #above this many changed keys sizes_as_of takes its grouped pass (500 keys: ~0.13 s against ~0.78 s per-key, local Postgres, 2026-12-08)
+SPARKLINE_CACHE_SETS = 8 #key sets kept
+_sparkline_cache = {"entries": {}} #(latest id, latest t, frozenset(keys)) -> (points, until); replaced whole, never edited in place
+
+
+def sparkline_points(keys):
+    """({item_key: last-24-hours hourly points}, end time) for every key asked for, in request order. Same shape and window as
+    each drop's `points`: the first point is the amount at the window start (when the key had one), then changes only.
+    A key with no history at all gets []. A key first seen inside the window gets {t: window start, size: 0} first, but only
+    when the history itself reaches back to the window start (record_history counts a never-seen key as 0); on a younger
+    history the earlier amount is unknown, so no start point. Bulk lookups only, never one query per key.
+    The window ends at the latest hourly totals point; with no history yet every key gets [] and the end is None.
+    Cached per (latest point, key set): the answer only changes when a new hourly point lands.
+    The returned point lists are the cached ones: callers must not edit them (copy first), or later replies change."""
+    latest = latest_totals()
+    if latest is None or not keys:
+        return {key: [] for key in keys}, iso_utc(latest.t) if latest is not None else None
+    cache_key = (latest.id, latest.t, frozenset(keys))
+    entry = _sparkline_cache["entries"].get(cache_key)
+    if entry is not None:
+        return {key: entry[0][key] for key in keys}, entry[1]
+
+    since = latest.t - timedelta(hours=SPARKLINE_HOURS)
+    points = {key: [] for key in keys}
+    start = sizes_as_of(since, known_rows(keys=list(points)), many=SPARKLINE_MANY_KEYS)
+    for key, size in start.items():
+        points[key].append({"t": iso_utc(since), "size": size})
+    for part in in_parts(points):
+        for key, t, size in db.session.query(InventoryHistory.item_key, InventoryHistory.t, InventoryHistory.size).filter(
+                InventoryHistory.base_id == DEFAULT_BASE_ID, InventoryHistory.item_key.in_(part),
+                InventoryHistory.t > since, InventoryHistory.t <= latest.t).order_by(InventoryHistory.t):
+            points[key].append({"t": iso_utc(t), "size": size})
+    oldest = db.session.query(func.min(InventoryTotalsHistory.t)).filter(InventoryTotalsHistory.base_id == DEFAULT_BASE_ID).scalar()
+    if oldest is not None and oldest <= since: #the history covers the whole window, so a key with no start amount began at 0
+        for key, rows in points.items():
+            if rows and key not in start:
+                rows.insert(0, {"t": iso_utc(since), "size": 0})
+    value = (points, iso_utc(latest.t))
+    #a point that landed while this ran may be mixed in: serve it, but don't cache it under the old key
+    still_latest = latest_totals()
+    if still_latest is not None and still_latest.id == latest.id:
+        entries = dict(_sparkline_cache["entries"])
+        entries[cache_key] = value
+        while len(entries) > SPARKLINE_CACHE_SETS:
+            del entries[next(iter(entries))] #oldest inserted
+        _sparkline_cache["entries"] = entries
+    return value
+
+
+def list_inventory(params, only_craftable, include_empty_arg_allowed, keys=None, exclude=None, sparkline=False):
     """The shared read behind GET /inventory, GET /craftables and POST /inventory/query. `params` maps parameter names to
     strings (request.args, or the POST body after query_inventory turned numbers and bools into their string forms).
     `keys`: only these item_keys (include_empty then defaults to true, and the reply lists `missing`). `exclude`: these
-    item_keys are left out before total and paging."""
+    item_keys are left out before total and paging. `sparkline` (needs keys): page 1 also carries `points` and `points_until`
+    for every requested key, whatever the paging, sort and filters; later pages leave them out."""
     page, err = params_int(params, "page", 1)
     if err:
         return err
@@ -471,8 +522,13 @@ def list_inventory(params, only_craftable, include_empty_arg_allowed, keys=None,
     reply = {"status":"Success", "updated_at": None, "total": 0, "page": page, "page_size": page_size, "items": []}
     if keys is not None:
         reply["missing"] = list(keys) #nothing is in stock when there is no snapshot, so every key is missing
-    if current is None:
+    def finish():
+        if sparkline and page == 1: #the points cover every requested key, so one page carries them; later pages skip the work
+            reply["points"], reply["points_until"] = sparkline_points(keys)
         return jsonify(reply)
+
+    if current is None:
+        return finish()
     reply["updated_at"] = current.committed_at.replace(tzinfo=UTC).isoformat()
 
     filters = [InventoryItem.snapshot_id == current.id]
@@ -536,7 +592,7 @@ def list_inventory(params, only_craftable, include_empty_arg_allowed, keys=None,
         reply["change_hours"] = change_hours
         reply["history_since"] = history_since() #changes can't reach back before the first hourly point
         reply["changes"] = {r.item_key: changes[r.item_key] for r in rows}
-    return jsonify(reply)
+    return finish()
 
 
 #hours -> ((snapshot id, hourly point used), {item_key: change}); each value replaced in one assignment
@@ -603,7 +659,8 @@ def key_list(body, name, limit):
 @inventory_bp.route("/inventory/query", methods=["POST"])
 def query_inventory():
     """GET /inventory with the filters in a JSON body, plus `keys` (only these item_keys) and `exclude` (leave these out).
-    A POST so that hundreds of keys fit (a GET request line is limited to about 4 KB). Public, like the GET."""
+    A POST so that hundreds of keys fit (a GET request line is limited to about 4 KB). Public, like the GET.
+    `sparkline: true` (needs `keys`) adds `points` and `points_until` to page 1 of the reply."""
     body, err = read_json_object()
     if err:
         return err
@@ -613,6 +670,13 @@ def query_inventory():
     exclude, err = key_list(body, "exclude", MAX_EXCLUDE)
     if err:
         return err
+    sparkline = body.get("sparkline")
+    if sparkline is None: #null counts as absent
+        sparkline = False
+    if not isinstance(sparkline, bool):
+        return error_reply("'sparkline' must be true or false.", 400)
+    if sparkline and keys is None:
+        return error_reply("'sparkline' needs 'keys': the points are for the listed item_keys only.", 400)
 
     params = {}
     for name in ("page", "page_size", "change_hours", "sort", "order", "include_empty", "kind", "search"):
@@ -627,7 +691,7 @@ def query_inventory():
         elif name in ("page", "page_size", "change_hours"):
             value = "?" #a JSON bool is not a number
         params[name] = value
-    return list_inventory(params, only_craftable=False, include_empty_arg_allowed=True, keys=keys, exclude=exclude)
+    return list_inventory(params, only_craftable=False, include_empty_arg_allowed=True, keys=keys, exclude=exclude, sparkline=sparkline)
 
 
 def history_days():
