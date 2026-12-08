@@ -1,10 +1,14 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
-import './index.css'
-import App from './App.tsx'
+import './dashboard/dashboard.css'
+import Dashboard from './dashboard/Dashboard'
+import { loadIcons } from './dashboard/icons'
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
+// Icons first, so the first render already has them.
+void loadIcons().then(() =>
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <Dashboard />
+    </StrictMode>,
+  ),
 )

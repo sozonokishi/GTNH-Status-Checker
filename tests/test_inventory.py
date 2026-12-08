@@ -773,14 +773,20 @@ check("B2 hours window excludes older completions", "Two Hours Ago" not in [x["o
       and "Two Hours Ago" in [x["output_label"] for x in completed(3)["data"]])
 check("B2 completed newest first", [x["completed_at"] for x in completed(3)["data"]] == sorted((x["completed_at"] for x in completed(3)["data"]), reverse=True))
 
-# latest=true is exactly the last post, and nothing once that post is over 70 s old
+# latest=true is exactly the last post, whatever its age (the dashboard judges staleness from updated_at)
 tick()
 post("/update-crafts", [cpu("L1")])
 j = client.get("/get-crafts?latest=true").get_json()
 check("B2 latest = the last post's crafts", [c["output_label"] for c in j["data"]] == ["L1"], j)
 tick(100)
 j = client.get("/get-crafts?latest=true").get_json()
-check("B2 latest empty when the last post is over 70 s old, updated_at kept", j["data"] == [] and j["updated_at"] == iso(CLOCK[0] - _td(seconds=100)), j)
+check("B5 latest still the last post's crafts when it is over 70 s old, with its updated_at", [c["output_label"] for c in j["data"]] == ["L1"]
+      and j["updated_at"] == iso(CLOCK[0] - _td(seconds=100)), j)
+tick(2 * 3600)
+j = client.get("/get-crafts?latest=true").get_json()
+check("B5 latest still the last post's crafts after 2 h without posts (no 1-hour window)", [c["output_label"] for c in j["data"]] == ["L1"], j)
+check("B5 ...but an explicit from still applies", client.get("/get-crafts?latest=true&from=" + iso(CLOCK[0] - _td(minutes=30)).replace("+", "%2B")).get_json()["data"] == [])
+tick(-2 * 3600)
 j = client.get("/get-crafts").get_json()
 check("B2 default /get-crafts (last hour) still lists it", "L1" in [c["output_label"] for c in j["data"]], j)
 
@@ -1135,6 +1141,17 @@ inventory.MANY_KEYS = 500
 inventory._changes_cache.clear()
 check("B4 many-keys path: same changes and order", _grouped["changes"] == _by_key["changes"]
       and [i["item_key"] for i in _grouped["items"]] == [i["item_key"] for i in _by_key["items"]], _grouped["changes"])
+j = client.get("/inventory?sort=size&page_size=50").get_json()
+_kinds = [i["kind"] for i in j["items"]]
+check("B5 sort=size lists items first, then fluids (counts never mixed with mB), each biggest first",
+      _kinds == sorted(_kinds, key=lambda k: k != "item") and "fluid" in _kinds and j["items"][-1]["item_key"] == "fluid:lava"
+      and [i["size"] for i in j["items"] if i["kind"] == "item"] == sorted([i["size"] for i in j["items"] if i["kind"] == "item"], reverse=True), _kinds)
+j = client.get("/inventory?sort=size&order=asc&page_size=50").get_json()
+_items = [i["size"] for i in j["items"] if i["kind"] == "item"]
+check("B5 sort=size asc: items first (smallest first), then fluids", [i["kind"] for i in j["items"]] == ["item"] * len(_items) + ["fluid"]
+      and _items == sorted(_items) and j["items"][0]["kind"] == "item", [(i["kind"], i["size"]) for i in j["items"]])
+j = client.get("/inventory?sort=size&kind=fluid").get_json()
+check("B5 sort=size with kind=fluid: only fluids", [i["item_key"] for i in j["items"]] == ["fluid:lava"], j)
 for qs in ["sort=change", "change_hours=2", "change_hours=abc", "change_hours=1&sort=bogus"]:
     r = client.get("/inventory?" + qs)
     check(f"B4 /inventory?{qs} -> 400", r.status_code == 400, r.get_json())
@@ -1186,7 +1203,8 @@ check("B4 /summary totals (distinct keys; in stock = above 0)", j["totals"] == {
       "craftables": 0}, j["totals"])
 CLOCK[0] = CLOCK[0] + _td(minutes=5)
 j = summary()
-check("B4 /summary: craft feed over 70 s old -> nothing in progress", j["counts"]["crafts_in_progress"] == 0 and j["counts"]["stuck"] == 0, j)
+check("B5 /summary: craft feed over 70 s old -> still the last report's counts (staleness from crafts_updated_at)",
+      j["counts"]["crafts_in_progress"] == 2 and j["counts"]["stuck"] == 1, j)
 crafts_mod.utc_now_naive = _real_clock
 
 # drops compare clock hours: points drift around the hour, and a point a few seconds under an hour old must still be used

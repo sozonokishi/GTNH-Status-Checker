@@ -14,7 +14,7 @@ until then, those items show a placeholder on the dashboard.
 
   python tools/build_icons.py                          # fetch the live list
   python tools/build_icons.py --inventory saved.json   # use a saved list
-  python tools/build_icons.py --sample gtnh-dashboard/src/mockup/liveSample.json
+  python tools/build_icons.py --sample C:/path/outside/the/repo/liveSample.json   # a frozen copy of the live list; keep it outside the repo, never commit it
 """
 import argparse
 import filecmp

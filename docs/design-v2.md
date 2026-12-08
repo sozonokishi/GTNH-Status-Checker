@@ -228,6 +228,12 @@ Order agreed: split app.py (done, f631be5), then the dashboard, then request/can
 - one item's history;
 - totals history.
 
+**As built (B5, 2026-12-08): the new dashboard replaces `/`** (owner decision: replace directly, no preview page). The mockup moved from `src/mockup/` to `src/dashboard/` and reads the live API (`api.ts`). The old `App.tsx` and the mockup's sample data were removed; git history keeps both.
+- Polling: `/summary` and `/get-crafts?latest=true` every 30 s; `/crafts/completed` and `/inventory/drops` every 60 s; `/inventory` on a parameter change and every 5 min. It pauses while the tab is hidden, and a failed request retries after 15 s while the last good data stays on screen.
+- **`latest=true` now returns the last report whatever its age** (changed 2026-12-08 after review). It used to go empty 70 s after the last post, so one late post showed "Nothing is crafting" for up to 3 minutes before the page called the feed stale. The page judges staleness from `updated_at` (stale after 3 min), and `/summary` counts follow the same rule.
+- `/inventory?sort=size` lists items first, then fluids, so counts are never compared with mB (as in the mockup). This also applies to `/craftables`.
+- The item window opens on 24 h until an item has 2 days of history.
+
 **Units:** all charts and lists branch on `kind`, because fluids are in mB.
 
 **Craft sub-item retention (owner, 2026-12-06):**

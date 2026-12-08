@@ -223,9 +223,10 @@ def feed_fields(feed):
 def latest_filters(feed):
     """Filters for the crafts in progress right now (the latest post), shared by /get-crafts?latest=true and /summary."""
     if feed is not None:
-        #exactly what the last post reported, if it is recent: nothing if it had no busy CPU or is over 70 s old
-        recent = feed.last_craft_post_at is not None and utc_now_naive() - feed.last_craft_post_at <= CHAIN_GAP
-        batch = feed.last_craft_batch_id if recent else None
+        #exactly what the last post reported (nothing if it had no busy CPU), WHATEVER ITS AGE: the reader judges staleness
+        #from updated_at. (Until 2026-12-08 this went empty after 70 s, so one late post showed "nothing is crafting"
+        #for minutes before the dashboard called the feed stale; B5 review.)
+        batch = feed.last_craft_batch_id
         #never compare with None: that becomes "batch_id IS NULL" and would match old rows without a batch
         return [Crafts.batch_id == batch if batch is not None else false()]
     #no post since this code was deployed: the old rule (newest batch, if within 70 s)
@@ -260,12 +261,13 @@ def get_crafts():
     filter_statements.append(Crafts.created_time <= created_to)
 
     #filter created from time
-    created_from = request.args.get("from")
+    from_arg = request.args.get("from")
     try:
-        created_from = datetime.fromisoformat(created_from)
+        created_from = datetime.fromisoformat(from_arg)
     except (TypeError, ValueError):
         created_from = created_to - timedelta(hours=1) #going to just have whatever created_to - 1 if there is no value
-    filter_statements.append(Crafts.created_time >= created_from)
+    from_filter = Crafts.created_time >= created_from
+    filter_statements.append(from_filter)
 
     feed = db.session.get(FeedStatus, DEFAULT_BASE_ID)
 
@@ -278,6 +280,9 @@ def get_crafts():
             return jsonify({"status":"Error", "message":"Parameter 'latest' must be one of ['true','1'] or ['false','0'] (case insensitive)."}), 400
 
         if isLatest:
+            if feed is not None and from_arg is None:
+                #the last post is found by its batch; the default 1-hour window would hide it after an hour without posts
+                filter_statements.remove(from_filter)
             filter_statements.extend(latest_filters(feed))
 
     crafts_query = Crafts.query.filter(*filter_statements).order_by(Crafts.created_time.desc(), Crafts.id.desc()).all()

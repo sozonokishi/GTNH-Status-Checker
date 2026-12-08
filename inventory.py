@@ -1,5 +1,5 @@
 from flask import Blueprint, request, jsonify, current_app
-from sqlalchemy import func, delete, insert, select
+from sqlalchemy import func, delete, insert, select, case
 from sqlalchemy.orm import aliased
 import hashlib
 import re
@@ -485,8 +485,11 @@ def list_inventory(only_craftable, include_empty_arg_allowed):
     else:
         sort_column = func.lower(display_label) if sort == "label" else InventoryItem.size
         direction = sort_column.desc() if order == "desc" else sort_column.asc()
+        #amounts mix units (items are counts, fluids mB), so a size sort lists items first, then fluids, and never
+        #compares a count with millibuckets (as the approved mockup does)
+        groups = [case((InventoryItem.kind == "item", 0), else_=1)] if sort == "size" else []
         #id as the last sort key keeps paging stable when labels or sizes repeat
-        rows = query.order_by(direction, InventoryItem.id).offset(offset).limit(page_size).all()
+        rows = query.order_by(*groups, direction, InventoryItem.id).offset(offset).limit(page_size).all()
     reply["items"] = [
         {"item_key": r.item_key, "name": r.name, "damage": r.damage, "label": r.label, "size": r.size, "craftable": r.craftable,
          "kind": r.kind}

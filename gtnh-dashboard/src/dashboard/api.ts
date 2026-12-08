@@ -1,0 +1,179 @@
+// Typed access to the backend (read-only GETs) and the small polling hooks built on it.
+import { useEffect, useRef, useState } from 'react'
+import type { CraftDetailResponse } from './types'
+
+export const API_BASE: string = (import.meta.env.VITE_API_BASE || 'https://gtnh-status-checker.onrender.com').replace(/\/+$/, '')
+
+// Render's free tier can take close to a minute to wake up, so allow that long before giving up.
+const TIMEOUT_MS = 60_000
+const RETRY_MS = 15_000 // after a failed poll
+
+export class ApiError extends Error {
+  status: number | null // null: the request never got an answer (offline, timeout, CORS, DNS)
+  constructor(status: number | null, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
+export async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS)
+  const onAbort = () => ctrl.abort()
+  signal?.addEventListener('abort', onAbort)
+  try {
+    const r = await fetch(API_BASE + path, { signal: ctrl.signal, headers: { Accept: 'application/json' } })
+    if (!r.ok) {
+      let msg = `HTTP ${r.status}`
+      try {
+        const body = await r.json()
+        if (typeof body?.message === 'string') msg = body.message
+      } catch {
+        // not JSON (e.g. a gateway error page): keep the status text
+      }
+      throw new ApiError(r.status, msg)
+    }
+    return (await r.json()) as T
+  } catch (e) {
+    if (e instanceof ApiError) throw e
+    if (signal?.aborted) throw e // cancelled by us, not a failure
+    throw new ApiError(null, 'No answer from the server')
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', onAbort)
+  }
+}
+
+// ---- hooks
+
+export interface Poll<T> {
+  stale: boolean // `data` is from an earlier path: nothing has succeeded yet for the current one
+  data: T | null // last good answer for the last path that succeeded; kept while a refetch is running or failing
+  error: ApiError | null // set when the latest attempt failed; cleared by the next success
+  loading: boolean // no answer yet for the current path
+  at: number | null // when `data` arrived
+}
+
+interface PollState<T> {
+  data: T | null
+  error: ApiError | null
+  at: number | null
+  donePath: string | null // the path of the latest finished attempt (success or failure)
+  okPath: string | null // the path `data` belongs to
+}
+
+// Fetches `path` now, then every `everyMs` (null: once). Pauses while the tab is hidden and refetches when it
+// comes back. `path` null: does nothing. The last good data stays put when a refetch fails.
+export function usePoll<T>(path: string | null, everyMs: number | null): Poll<T> {
+  const [s, setS] = useState<PollState<T>>({ data: null, error: null, at: null, donePath: null, okPath: null })
+  useEffect(() => {
+    if (path == null) return
+    let alive = true
+    let inflight = false
+    let retry: number | undefined
+    const ctrl = new AbortController()
+    const run = async () => {
+      if (inflight || document.visibilityState === 'hidden') return
+      clearTimeout(retry)
+      inflight = true
+      try {
+        const data = await getJson<T>(path, ctrl.signal)
+        if (alive) setS({ data, error: null, at: Date.now(), donePath: path, okPath: path })
+      } catch (e) {
+        if (alive) {
+          setS((p) => ({ ...p, error: e instanceof ApiError ? e : new ApiError(null, 'Request failed'), donePath: path }))
+          // a polled feed retries sooner than its normal interval after a failure
+          if (everyMs) retry = window.setTimeout(run, Math.min(everyMs, RETRY_MS))
+        }
+      } finally {
+        inflight = false
+      }
+    }
+    void run()
+    const id = everyMs ? setInterval(run, everyMs) : undefined
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void run()
+    }
+    // a one-shot request (everyMs null) has nothing to refresh when the tab comes back
+    if (everyMs) document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      alive = false
+      ctrl.abort()
+      clearInterval(id)
+      clearTimeout(retry)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [path, everyMs])
+  const current = s.donePath === path
+  return {
+    data: s.data,
+    error: current ? s.error : null, // an error belongs to the path it happened on
+    loading: path != null && !current,
+    stale: path != null && s.data !== null && s.okPath !== path,
+    at: s.at,
+  }
+}
+
+// Details of the crafts in `ids`: fetched when the id list changes and again whenever `tick` changes
+// (pass the craft feed's updated_at, so details refresh with each craft post). A craft whose detail
+// can't be had (deleted, server down) is listed in `failed`; its earlier detail, if any, is kept.
+export function useCraftDetails(ids: number[], tick: string | null) {
+  const [details, setDetails] = useState<Record<number, CraftDetailResponse>>({})
+  const [failed, setFailed] = useState<Record<number, true>>({})
+  const have = useRef<Set<number>>(new Set()) // ids with a detail in hand
+  const lastTick = useRef<string | null | undefined>(undefined)
+  const key = ids.join(',')
+  useEffect(() => {
+    const list = key === '' ? [] : key.split(',').map(Number)
+    // A new id list fetches only the ids not held yet; a new craft post (tick) refreshes all of them.
+    have.current = new Set([...have.current].filter((id) => list.includes(id)))
+    const refresh = lastTick.current !== tick
+    lastTick.current = tick
+    const queue = refresh ? [...list] : list.filter((id) => !have.current.has(id))
+    if (queue.length === 0) return
+    let alive = true
+    const ctrl = new AbortController()
+    const worker = async () => {
+      for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
+        if (document.visibilityState === 'hidden') return
+        try {
+          const d = await getJson<CraftDetailResponse>(`/api/crafts/${id}`, ctrl.signal)
+          if (!alive) return
+          have.current.add(id)
+          // keep only the ids still listed (plus this one), so the cache doesn't grow all session
+          setDetails((p) => Object.fromEntries([...Object.entries(p).filter(([k]) => list.includes(Number(k))), [id, d]]))
+          setFailed((p) => {
+            if (!p[id]) return p
+            const { [id]: _, ...rest } = p
+            return rest
+          })
+        } catch {
+          if (!alive) return
+          setFailed((p) => ({ ...p, [id]: true }))
+        }
+      }
+    }
+    // a few at a time, so "show all" on a long list doesn't open dozens of connections at once
+    for (let i = 0; i < Math.min(4, queue.length); i++) void worker()
+    return () => {
+      alive = false
+      ctrl.abort()
+    }
+  }, [key, tick])
+  // Anything no longer listed is dropped from what the caller sees.
+  const listed = new Set(ids)
+  return {
+    details: Object.fromEntries(Object.entries(details).filter(([k]) => listed.has(Number(k)))) as Record<number, CraftDetailResponse>,
+    failed,
+  }
+}
+
+// A value that follows `value` after it has stopped changing for `ms` (for the search box).
+export function useDebounced<T>(value: T, ms: number): T {
+  const [v, setV] = useState(value)
+  useEffect(() => {
+    const id = setTimeout(() => setV(value), ms)
+    return () => clearTimeout(id)
+  }, [value, ms])
+  return v
+}
