@@ -1156,8 +1156,9 @@ INV_CLOCK[0] = at(15, 12, 25)
 # plain_label: formatting codes are ignored by search and A-Z sort; the label itself is returned unchanged
 check("B4 plain_text strips codes; a label of only codes keeps no plain_label", inventory.plain_text("§5Purple §lThing§") == "Purple Thing"
       and inventory.plain_text("§5") is None)
-upload_at(at(15, 12, 30), stock(**LATER) + [item("mod:purple", 3, label="§5Purple §lThing"),
-                                            item("mod:aard", 3, label="§aAardvark"), item("mod:banana", 3, label="Banana")])
+CODED = [item("mod:purple", 3, label="§5Purple §lThing"), item("mod:aard", 3, label="§aAardvark"),
+         item("mod:banana", 3, label="Banana")]
+upload_at(at(15, 12, 30), stock(**LATER) + CODED)
 j = client.get("/inventory?search=purple thing").get_json()
 check("B4 search ignores formatting codes, label returned as sent", [i["label"] for i in j["items"]] == ["§5Purple §lThing"], j)
 j = client.get("/inventory?sort=label&page_size=3").get_json()
@@ -1187,6 +1188,24 @@ CLOCK[0] = CLOCK[0] + _td(minutes=5)
 j = summary()
 check("B4 /summary: craft feed over 70 s old -> nothing in progress", j["counts"]["crafts_in_progress"] == 0 and j["counts"]["stuck"] == 0, j)
 crafts_mod.utc_now_naive = _real_clock
+
+# drops compare clock hours: points drift around the hour, and a point a few seconds under an hour old must still be used
+upload_at(at(15, 13, 6), stock(**{**LATER, "iron": 350}) + CODED)
+j = drops()
+check("B4 drops at 13:06 compare with the 12:05 point", [(d["item_key"], d["pct_change"]) for d in j["data"]] == [("mod:iron:0", -50.0)]
+      and j["before_at"].startswith("2030-01-15T12:05"), j)
+upload_at(at(15, 14, 2), stock(**{**LATER, "iron": 350}) + CODED)
+j = drops()
+check("B4 drops at 14:02 compare with 13:06 (under an hour earlier, but the previous clock hour): no drop",
+      j["data"] == [] and j["before_at"].startswith("2030-01-15T13:06"), j)
+inventory.DROP_WINDOW_HOURS = 2
+inventory._drops_cache.update(entry=None)
+j = drops()
+check("B4 drops window 2: 14:02 compares with the 12:05 point (two clock hours back)",
+      [(d["item_key"], d["pct_change"]) for d in j["data"]] == [("mod:iron:0", -50.0)] and j["before_at"].startswith("2030-01-15T12:05")
+      and j["window_hours"] == 2, j)
+inventory.DROP_WINDOW_HOURS = 1
+inventory._drops_cache.update(entry=None)
 
 # settings
 os.environ["GTNH_TEST_F"] = "abc"

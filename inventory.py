@@ -33,7 +33,9 @@ MANY_KEYS = 500 #above this many keys, amounts at a past moment are read in one 
 #raise false alerts). Settings are Render environment variables.
 DROP_RATIO = env_float("DROP_ALERT_RATIO", 0.25, 0.01, 1.0)                   #a fall of at least this fraction...
 DROP_BASIS_POINTS = round(DROP_RATIO * 10000) #...compared in whole numbers, so amounts beyond float precision stay exact
-DROP_WINDOW_HOURS = min(env_int("DROP_ALERT_WINDOW_HOURS", 1, 1), 24 * HISTORY_DAYS) #...since the point at least this old
+#...since the point that many clock hours earlier. At most 167: totals rows are kept 7 days, so a point exactly 168 clock
+#hours back may already be pruned, and drops would then come and go with the minutes the points drift by.
+DROP_WINDOW_HOURS = min(env_int("DROP_ALERT_WINDOW_HOURS", 1, 1), 24 * HISTORY_DAYS - 1)
 DROP_MIN_ITEM = env_int("DROP_ALERT_MIN_ITEM", 64, 1)      #...from at least one stack (items)
 DROP_MIN_FLUID = env_int("DROP_ALERT_MIN_FLUID", 16000, 1) #...or 16 buckets (fluids, mB). Also the floor for /inventory changes.
 
@@ -593,13 +595,16 @@ def latest_totals():
 
 def compute_drops():
     """Significant drops (design-v2 5b), on hourly points only: each key's amount at the latest hourly point against its
-    amount at the newest point at least DROP_WINDOW_HOURS older. Returns (before_at, after_at, drops).
+    amount at the newest point from DROP_WINDOW_HOURS clock hours earlier or before (with the default 1, the 01:xx point is
+    compared with the 00:xx one). Returns (before_at, after_at, drops).
     The answer only changes when a new hourly point lands, so it is cached per pair of points (per worker process)."""
     latest = latest_totals()
     if latest is None:
         return None, None, []
+    #By clock hour, not by exact age: points drift a few seconds around the hour (live 2026-12-08: 00:01:08 then 01:01:07),
+    #and "at least 1 h older" then skipped the previous hour's point, making the window about 2 h.
     ref = InventoryTotalsHistory.query.filter(InventoryTotalsHistory.base_id == DEFAULT_BASE_ID,
-                                              InventoryTotalsHistory.t <= latest.t - timedelta(hours=DROP_WINDOW_HOURS))\
+                                              InventoryTotalsHistory.t < hour_of(latest.t) - timedelta(hours=DROP_WINDOW_HOURS - 1))\
         .order_by(InventoryTotalsHistory.t.desc()).first()
     if ref is None:
         return None, iso_utc(latest.t), [] #history not old enough yet
