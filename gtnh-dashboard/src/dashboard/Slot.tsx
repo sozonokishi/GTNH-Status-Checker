@@ -30,13 +30,14 @@ export interface SlotProps {
   px?: 32 | 48
   selected?: boolean
   onClick?: () => void
+  noTip?: boolean // no hover tooltip (the row around it says it all)
   mark?: 'fav' | 'ignored' // a favourite gets a star in the corner; an ignored one is dimmed
   noAmount?: boolean // the row already shows the amount as text: don't repeat it on the icon
 }
 
 // In-game style slot: bevelled square, icon, amount bottom-right, "Craft" for
 // craftable-but-empty, and a hover/focus/long-press tooltip like the game's.
-export default function Slot({ itemKey, label, size, kind = 'item', craftable, name, note, px = 48, selected, onClick, noAmount, mark }: SlotProps) {
+export default function Slot({ itemKey, label, size, kind = 'item', craftable, name, note, px = 48, selected, onClick, noAmount, mark, noTip }: SlotProps) {
   const wrap = useRef<HTMLSpanElement>(null)
   const timer = useRef<number | undefined>(undefined)
   const hide = useRef<number | undefined>(undefined)
@@ -101,7 +102,7 @@ export default function Slot({ itemKey, label, size, kind = 'item', craftable, n
       ) : (
         <span className={cls}>{inner}</span>
       )}
-      {tip && (
+      {tip && !noTip && (
         <span className="tip" role="tooltip" style={{ left: tip.x, top: tip.y, transform: tip.above ? 'translateY(-100%)' : undefined }}>
           <span className="t-name">
             <McText text={label} />

@@ -30,6 +30,7 @@ import { HiddenLine, IconToggle, IgnoredTag, ManageDialog, PrefButtons, StarMark
 import { refocus } from './focus'
 import { ManageContext } from './manageContext'
 import { keyOf, MAX_EXCLUDE, usePrefs } from './prefs'
+import type { ListId } from './prefs'
 import { mergeChunks, queryByKeys } from './invQuery'
 import Watched from './Watched'
 
@@ -95,6 +96,7 @@ export default function Dashboard() {
   const [expanded, setExpanded] = useState<number | null>(null)
   const [selected, setSelected] = useState<ItemRef | null>(null)
   const [manageOpen, setManageOpen] = useState(false)
+  const [manageTab, setManageTab] = useState<ListId>('items')
   const prefs = usePrefs()
   const page = useHashPage()
 
@@ -130,7 +132,7 @@ export default function Dashboard() {
   const lastData = Math.max(crafts.at ?? 0, summary.at ?? 0)
 
   return (
-    <ManageContext.Provider value={() => setManageOpen(true)}>
+    <ManageContext.Provider value={(tab) => (setManageTab(tab ?? 'items'), setManageOpen(true))}>
       {/* craft feed only: not on the Inventory page, which isn't built from it */}
       <FeedBanner show={craftsStale && page !== 'inventory'} feedKey={crafts.data?.updated_at ?? null} age={craftsAge === null ? 'yet' : ago(craftsAge)} never={craftsAge === null} />
     <div className="app">
@@ -249,7 +251,7 @@ export default function Dashboard() {
       </main>
 
       <ItemModal selected={selected} onClose={() => setSelected(null)} />
-      <ManageDialog open={manageOpen} onClose={() => setManageOpen(false)} />
+      <ManageDialog open={manageOpen} tab={manageTab} onClose={() => setManageOpen(false)} />
     </div>
     </ManageContext.Provider>
   )
@@ -449,6 +451,7 @@ function Highlights({
         noun={noun}
         showing={!!showIgn[k]}
         id={k}
+        list={k === 'done' ? 'crafts' : 'items'}
         onToggle={() => {
           setAll((x) => ({ ...x, [k]: !showIgn[k] })) // opens the whole list while ignored rows show, and closes it again after
           setShowIgn((x) => ({ ...x, [k]: !x[k] }))
@@ -746,7 +749,7 @@ function Crafts({
   return (
     <section className="panel">
       <h2 className="ptitle">Crafts in progress</h2>
-      {crafts.data !== null && hidden > 0 && <HiddenLine id="crafts" n={hidden} noun="craft" showing={showIgn} onToggle={() => setShowIgn(!showIgn)} />}
+      {crafts.data !== null && hidden > 0 && <HiddenLine id="crafts" list="crafts" n={hidden} noun="craft" showing={showIgn} onToggle={() => setShowIgn(!showIgn)} />}
       {crafts.data === null ? (
         <FeedWait error={crafts.error} />
       ) : rows.length === 0 ? (
@@ -1236,7 +1239,7 @@ function Inventory({
           Favourites only
         </label>
       </div>
-      {!favOnly && <HiddenLine id="inventory" n={hiddenN} noun="item" showing={showIgn} onToggle={() => (setShowIgn(!showIgn), setStart(0))} />}
+      {!favOnly && <HiddenLine id="inventory" list="items" n={hiddenN} noun="item" showing={showIgn} onToggle={() => (setShowIgn(!showIgn), setStart(0))} />}
       {/* same height as the line, while it has no count (yet) or nothing is hidden, so the grid doesn't move */}
       {!favOnly && !showIgn && !hiddenN && ignoreKeys.length > 0 && <p className="hidden-line placeholder" aria-hidden />}
       {(pinOn ? favKeys.length : 0) + (showIgn ? 0 : ignoreAll.length) > MAX_EXCLUDE && (

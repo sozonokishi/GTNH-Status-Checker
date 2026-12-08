@@ -1,8 +1,9 @@
 // Small pieces of the favourites / ignore feature that several panels share, and the Manage dialog.
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import Slot from './Slot'
 import { useManage } from './manageContext'
 import { refocus } from './focus'
-import type { MouseEvent, ReactNode } from 'react'
+import type { KeyboardEvent, MouseEvent, RefObject } from 'react'
 import { McText, plain } from './mcText'
 import { MAX_EXCLUDE, usePrefs } from './prefs'
 import type { ListId, PrefEntry, Which } from './prefs'
@@ -81,7 +82,7 @@ export function PrefButtons({ list, entry, ignoreHint, hiddenLine }: { list: Lis
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`
 
 // "3 ignored crafts hidden · Show · Manage". `n` null: not counted yet (nothing is shown).
-export function HiddenLine({ id, n, noun, showing, onToggle }: { id: string; n: number | null; noun: string; showing: boolean; onToggle: () => void }) {
+export function HiddenLine({ id, list, n, noun, showing, onToggle }: { id: string; list: ListId; n: number | null; noun: string; showing: boolean; onToggle: () => void }) {
   const manage = useManage()
   if (!showing && !n) return null
   return (
@@ -90,7 +91,7 @@ export function HiddenLine({ id, n, noun, showing, onToggle }: { id: string; n: 
       <button className="linkbtn" aria-pressed={showing} onClick={onToggle}>
         {showing ? 'Hide them' : 'Show them'}
       </button>
-      <button className="linkbtn" onClick={manage}>
+      <button className="linkbtn" onClick={() => manage(list)}>
         Manage
       </button>
     </p>
@@ -99,38 +100,54 @@ export function HiddenLine({ id, n, noun, showing, onToggle }: { id: string; n: 
 
 // ------------------------------------------------------------------ manage
 
-function Entries({ list, which, entries }: { list: ListId; which: Which; entries: PrefEntry[] }) {
+const matches = (e: PrefEntry, q: string) => !q || plain(e.label).toLowerCase().includes(q) || e.key.toLowerCase().includes(q)
+
+function Entries({ list, which, entries, q, searchRef }: { list: ListId; which: Which; entries: PrefEntry[]; q: string; searchRef: RefObject<HTMLInputElement | null> }) {
   const p = usePrefs()
+  const [open, setOpen] = useState<string | null>(null) // the row whose item_key is showing (tap or Enter on the name)
   const what = (list === 'items' ? 'item ' : 'craft ') + (which === 'fav' ? 'favourites' : 'ignore list')
+  const keyId = (k: string) => `mg-key-${list}-${which}-${encodeURIComponent(k)}`
+  const shown = [...entries].reverse().filter((e) => matches(e, q))
   return (
     <div className="mg-block">
       <h5>
-        {which === 'fav' ? 'Favourites' : 'Ignored'} <span className="count">{entries.length}</span>
+        {which === 'fav' ? 'Favourites' : 'Ignored'}{' '}
+        <span className="count">{q ? `${shown.length} of ${entries.length}` : entries.length}</span>
       </h5>
-      {entries.length === 0 ? (
-        <p className="empty">None.</p>
+      {shown.length === 0 ? (
+        <p className="empty">{entries.length === 0 ? 'None.' : 'No matches.'}</p>
       ) : (
         <ul>
-          {[...entries].reverse().map((e) => (
+          {shown.map((e) => (
             <li key={e.key} className="mg-row">
+              <Slot itemKey={e.key} label={e.label} size={0} kind={e.kind ?? 'item'} px={32} noAmount noTip />
               <div className="mg-text">
-                <span className="name" title={plain(e.label)}>
-                  <McText text={e.label} />
-                </span>
-                <code>{e.key}</code>
+                <button
+                  className="mg-name"
+                  title={`${plain(e.label)}\n${e.key}`}
+                  aria-expanded={open === e.key}
+                  aria-controls={open === e.key ? keyId(e.key) : undefined}
+                  onClick={() => setOpen(open === e.key ? null : e.key)}
+                >
+                  <span className="name">
+                    <McText text={e.label} />
+                  </span>
+                </button>
+                {open === e.key && <code id={keyId(e.key)}>{e.key}</code>}
               </div>
               <button
-                className="btn mg-remove"
+                className="mg-remove"
                 aria-label={`Remove ${plain(e.label)} from the ${what}`}
+                title="Remove"
                 onClick={(ev) => {
-                  // the row goes away: focus the next Remove button, else the previous one, else Close
+                  // the row goes away: focus the next Remove button, else the previous one, else the search box
                   const li = ev.currentTarget.closest('li')
-                  const next = li?.nextElementSibling ?? li?.previousElementSibling
+                  const near = li?.nextElementSibling ?? li?.previousElementSibling
                   p.remove(list, which, e.key)
-                  window.setTimeout(() => (next?.querySelector<HTMLElement>('button') ?? document.querySelector<HTMLElement>('.manage .ih-head button'))?.focus(), 60)
+                  window.setTimeout(() => (near?.querySelector<HTMLElement>('.mg-remove') ?? searchRef.current)?.focus(), 60)
                 }}
               >
-                Remove
+                <span aria-hidden>&times;</span>
               </button>
             </li>
           ))}
@@ -143,51 +160,109 @@ function Entries({ list, which, entries }: { list: ListId; which: Which; entries
   )
 }
 
-export function ManageDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const ref = useRef<HTMLDialogElement>(null)
+const TABS: { id: ListId; label: string; sub: string }[] = [
+  { id: 'items', label: 'Items', sub: 'inventory, drops, Watched' },
+  { id: 'crafts', label: 'Crafts', sub: 'in progress, stuck, ended' },
+]
+
+function ManageBody({ initial, onClose }: { initial: ListId; onClose: () => void }) {
   const p = usePrefs()
+  const [tab, setTab] = useState<ListId>(initial)
+  const [q, setQ] = useState('')
+  const searchRef = useRef<HTMLInputElement>(null)
+  const needle = q.trim().toLowerCase()
+  const count = (l: ListId) => p.prefs[l].fav.length + p.prefs[l].ignore.length
+  const onKey = (e: KeyboardEvent<HTMLButtonElement>) => {
+    const i = TABS.findIndex((t) => t.id === tab)
+    const to = e.key === 'ArrowRight' ? i + 1 : e.key === 'ArrowLeft' ? i - 1 : e.key === 'Home' ? 0 : e.key === 'End' ? TABS.length - 1 : null
+    if (to === null) return
+    e.preventDefault()
+    const t = TABS[(to + TABS.length) % TABS.length]
+    setTab(t.id)
+    document.getElementById('mg-tab-' + t.id)?.focus()
+  }
+  const t = TABS.find((x) => x.id === tab)!
+  return (
+    <div
+      className="manage"
+      onKeyDown={(e) => {
+        // Esc clears the search first, wherever focus is in the dialog; with it empty, Esc closes the dialog as usual
+        if (e.key === 'Escape' && q) {
+          e.preventDefault()
+          e.stopPropagation()
+          setQ('')
+        }
+      }}
+    >
+      <div className="mg-head">
+        <div className="ih-head">
+          <h3>Favourites and ignored</h3>
+          <button className="btn" onClick={onClose}>
+            Close
+          </button>
+        </div>
+        <div className="mg-tools">
+          <div className="mg-tabs" role="tablist" aria-label="Which lists">
+            {TABS.map((x) => (
+              <button
+                key={x.id}
+                id={'mg-tab-' + x.id}
+                role="tab"
+                aria-selected={tab === x.id}
+                aria-controls="mg-panel"
+                tabIndex={tab === x.id ? 0 : -1}
+                onClick={() => setTab(x.id)}
+                onKeyDown={onKey}
+              >
+                {x.label} <span className="count">{count(x.id)}</span>
+              </button>
+            ))}
+          </div>
+          <input
+            ref={searchRef}
+            type="search"
+            className="mg-search"
+            placeholder="Search name or key"
+            aria-label="Search the lists by name or key"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+          />
+        </div>
+      </div>
+      <div className="mg-body" role="tabpanel" id="mg-panel" aria-labelledby={'mg-tab-' + tab}>
+        <p className="hint">
+          Saved in this browser only (a phone and a computer keep their own). Used for: {t.sub}. Remove undoes an entry at once.
+          {tab === 'crafts' && ' An ignored craft that gets stuck is still shown, greyed out and counted.'}
+        </p>
+        {!p.persisted && <p className="net-note">This browser is not letting the page save anything (private mode, or storage is full or off). Your lists last until this tab is closed.</p>}
+        <div className="mg-cols">
+          <Entries list={tab} which="fav" entries={p.prefs[tab].fav} q={needle} searchRef={searchRef} />
+          <Entries list={tab} which="ignore" entries={p.prefs[tab].ignore} q={needle} searchRef={searchRef} />
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export function ManageDialog({ open, tab, onClose }: { open: boolean; tab: ListId; onClose: () => void }) {
+  const ref = useRef<HTMLDialogElement>(null)
   useEffect(() => {
     const d = ref.current
     if (!d) return
     if (open && !d.open) d.showModal()
     if (!open && d.open) d.close()
   }, [open])
-  const body: ReactNode = open && (
-    <div className="manage">
-      <div className="ih-head">
-        <h3>Favourites and ignored</h3>
-        <button className="btn" onClick={onClose} autoFocus>
-          Close
-        </button>
-      </div>
-      <p className="hint">
-        Saved in this browser only, so a phone and a computer keep their own lists. Items and crafts have separate lists. Removing an entry undoes it at once.
-      </p>
-      {!p.persisted && <p className="net-note">This browser is not letting the page save anything (private mode, or storage is full or off). Your lists last until this tab is closed.</p>}
-      <h4 className="mg-h">Items (inventory, drops, Watched)</h4>
-      <div className="mg-cols">
-        <Entries list="items" which="fav" entries={p.prefs.items.fav} />
-        <Entries list="items" which="ignore" entries={p.prefs.items.ignore} />
-      </div>
-      <h4 className="mg-h">Crafts (in progress, stuck, ended)</h4>
-      <div className="mg-cols">
-        <Entries list="crafts" which="fav" entries={p.prefs.crafts.fav} />
-        <Entries list="crafts" which="ignore" entries={p.prefs.crafts.ignore} />
-      </div>
-      <p className="hint">An ignored craft that gets stuck is still shown, greyed out and counted, so a real jam is never hidden.</p>
-    </div>
-  )
   return (
     <dialog
       ref={ref}
-      className="modal"
+      className="modal manage-modal"
       aria-label="Favourites and ignored"
       onClose={onClose}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose()
       }}
     >
-      {body}
+      {open && <ManageBody initial={tab} onClose={onClose} />}
     </dialog>
   )
 }

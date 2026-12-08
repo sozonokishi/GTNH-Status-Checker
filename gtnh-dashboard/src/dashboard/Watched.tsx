@@ -93,7 +93,7 @@ export default function Watched({
     <section className="dash-group" aria-labelledby="grp-watched">
       <header className="group-head">
         <h2 id="grp-watched">Watched</h2>
-        <button className="group-link linkbtn" onClick={manage}>
+        <button className="group-link linkbtn" onClick={() => manage('items')}>
           Manage favourites
         </button>
       </header>
