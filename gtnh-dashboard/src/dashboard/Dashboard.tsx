@@ -2,6 +2,8 @@ import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import LineChart from './Chart'
 import { ago, amount, compact, dayHour, exact, stuckColor } from './format'
 import { ApiError, getJson, postJson, useCraftDetails, useDebounced, usePoll, usePollWith } from './api'
+import { useIdle } from './idle'
+import { matchedKeys } from './matchedKeys'
 import type { Poll } from './api'
 import Slot from './Slot'
 import type {
@@ -47,6 +49,7 @@ const INV_STALE_AFTER_MS = 15 * 60_000
 const CYAN = '#22d3ee'
 const DEFAULT_THRESHOLD = 5 // only until the server reports its own stuck_threshold
 const SECOND = 1000
+const ALERT_POLL_MS = 30 * SECOND // /summary and /get-crafts: also the idle interval, so idle mode never changes the stale/late margins
 
 function useNow(everyMs = 5000) {
   const [now, setNow] = useState(() => Date.now())
@@ -101,8 +104,8 @@ export default function Dashboard() {
   const page = useHashPage()
 
   // The live feeds. Each keeps its last good answer when a refetch fails.
-  const summary = usePoll<SummaryResponse>('/summary', 30 * SECOND)
-  const crafts = usePoll<CraftsResponse>('/get-crafts?latest=true', 30 * SECOND) // the game posts every 60 s
+  const summary = usePoll<SummaryResponse>('/summary', ALERT_POLL_MS, ALERT_POLL_MS)
+  const crafts = usePoll<CraftsResponse>('/get-crafts?latest=true', ALERT_POLL_MS, ALERT_POLL_MS) // the game posts every 60 s
   const completed = usePoll<CompletedCraftsResponse>('/crafts/completed?hours=1', 60 * SECOND)
   const drops = usePoll<DropsResponse>('/inventory/drops', 60 * SECOND)
 
@@ -113,6 +116,10 @@ export default function Dashboard() {
   const threshold = crafts.data?.stuck_threshold ?? summary.data?.stuck_threshold ?? DEFAULT_THRESHOLD
   const craftsAt = newest(crafts.data?.updated_at, summary.data?.crafts_updated_at)
   const invAt = newest(summary.data?.inventory_updated_at)
+  // Idle mode (idle.ts): /summary and /get-crafts keep their normal interval, so the stale verdicts below stay
+  // honest while idle; only the other feeds pause.
+  const idleState = useIdle()
+  const bannersRef = useBannerHeight()
   const craftsAge = craftsAt === null ? null : now - craftsAt
   const invAge = invAt === null ? null : now - invAt
 
@@ -134,7 +141,11 @@ export default function Dashboard() {
   return (
     <ManageContext.Provider value={(tab) => (setManageTab(tab ?? 'items'), setManageOpen(true))}>
       {/* craft feed only: not on the Inventory page, which isn't built from it */}
-      <FeedBanner show={craftsStale && page !== 'inventory'} feedKey={crafts.data?.updated_at ?? null} age={craftsAge === null ? 'yet' : ago(craftsAge)} never={craftsAge === null} />
+      {/* one sticky stack: the red feed warning on top, the calm idle notice below it; both can show */}
+      <div className="banners" ref={bannersRef}>
+        <FeedBanner show={craftsStale && page !== 'inventory'} feedKey={crafts.data?.updated_at ?? null} age={craftsAge === null ? 'yet' : ago(craftsAge)} never={craftsAge === null} />
+        <IdleBanner show={idleState.paused} />
+      </div>
     <div className="app">
       <nav className="side" aria-label="Pages">
         <div className="side-brand">
@@ -316,13 +327,9 @@ function FreshChip({ what, ageMs, known, everyMs, staleMs, every, stale }: { wha
   )
 }
 
-// Full-width warning across the top of every page while the craft feed is silent.
-// Closing it hides it for this outage only: if the feed comes back and stops again, it shows again.
-// Its height goes into --banner-h so the sticky sidebar sits under it.
-function FeedBanner({ show, feedKey, age, never }: { show: boolean; feedKey: string | null; age: string; never: boolean }) {
-  const [closedFor, setClosedFor] = useState<string | null | undefined>(undefined)
+// Puts the height of the banner stack into --banner-h (0 when it is empty) so the sticky sidebar sits under it.
+function useBannerHeight() {
   const ref = useRef<HTMLDivElement>(null)
-  const visible = show && closedFor !== feedKey
   useLayoutEffect(() => {
     const root = document.documentElement
     const el = ref.current
@@ -338,10 +345,31 @@ function FeedBanner({ show, feedKey, age, never }: { show: boolean; feedKey: str
       ro.disconnect()
       root.style.setProperty('--banner-h', '0px')
     }
-  }, [visible])
+  }, [])
+  return ref
+}
+
+// Calm grey strip while idle mode is on (no input for IDLE_MS, see idle.ts). Any input ends it. It never replaces
+// the red feed warning; the two stack.
+function IdleBanner({ show }: { show: boolean }) {
+  if (!show) return null
+  return (
+    <div className="banner paused" role="status">
+      <span>
+        <b>Idle:</b> big panels are paused to save bandwidth; alerts stay live. Move the mouse or press a key to resume.
+      </span>
+    </div>
+  )
+}
+
+// Full-width warning across the top of every page while the craft feed is silent.
+// Closing it hides it for this outage only: if the feed comes back and stops again, it shows again.
+function FeedBanner({ show, feedKey, age, never }: { show: boolean; feedKey: string | null; age: string; never: boolean }) {
+  const [closedFor, setClosedFor] = useState<string | null | undefined>(undefined)
+  const visible = show && closedFor !== feedKey
   if (!visible) return null
   return (
-    <div className="banner" role="alert" ref={ref}>
+    <div className="banner" role="alert">
       <span>
         <b>{never ? 'The craft feed has not reported yet.' : `Craft feed stopped reporting ${age}.`}</b> The in-game script may be down, so crafts shown are the last known state, not
         current.
@@ -1016,12 +1044,13 @@ function Inventory({
   const hiddenOn = measured !== null && !favOnly && !showIgn && ignoreKeys.length > 0
   const hiddenPoll = usePollWith(
     hiddenOn ? 'hidden|' + JSON.stringify(hiddenBody) + '|' + ignoreKeys.join(',') : null,
-    (signal) => queryByKeys(hiddenBody, ignoreKeys, signal),
+    (signal) => queryByKeys({ ...hiddenBody, keys_only: true }, ignoreKeys, signal),
     5 * 60 * SECOND,
   )
-  // counts ignored keys that match (NBT variants share a key, so rows would over-count)
+  // counts ignored keys that match (NBT variants share a key, so rows would over-count). A new server answers keys_only
+  // with matched_keys and no rows; an old one ignores the flag and sends rows, whose keys matchedKeys() counts instead.
   // the last count is kept while a new one loads (poll data stays), so the line doesn't blink and move the grid
-  const hiddenN = hiddenOn && hiddenPoll.data ? new Set(hiddenPoll.data.flatMap((r) => r.items.map((x) => x.item_key))).size : null
+  const hiddenN = hiddenOn && hiddenPoll.data ? matchedKeys(hiddenPoll.data).size : null
 
   // What the grid or table shows: the server's page, or a page of the favourites.
   const favAll = favRes?.items ?? []

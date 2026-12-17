@@ -133,6 +133,9 @@ export interface InventoryResponse {
   // and the time of the latest hourly point. Older servers ignore the flag and send neither.
   points?: Record<string, HistoryPoint[]>
   points_until?: string | null
+  // POST /inventory/query with `keys_only: true`: the distinct item_keys among all matches (not paged), with no `items`.
+  // Older servers ignore the flag and send `items` instead: count their keys (matchedKeys in matchedKeys.ts).
+  matched_keys?: string[]
 }
 
 // POST /inventory/query body: the GET /inventory parameters as JSON, plus two key lists.
@@ -150,6 +153,7 @@ export interface InventoryQueryBody {
   keys?: string[]
   exclude?: string[]
   sparkline?: boolean // only with keys
+  keys_only?: boolean // reply with the distinct matching item_keys only (`matched_keys`), no rows; for counting
 }
 
 // GET /summary: everything the top of the page needs in one cheap call

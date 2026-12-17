@@ -273,6 +273,7 @@ def get_crafts():
 
     #filter to only take latest batch
     latest_arg = request.args.get("latest")
+    echo_window = True #echo from/to; not for plain latest=true: they would be now-based and change the ETag on every call
     if latest_arg is not None:
         try:
             isLatest = boolean_mapper(latest_arg, True, False)
@@ -280,6 +281,7 @@ def get_crafts():
             return jsonify({"status":"Error", "message":"Parameter 'latest' must be one of ['true','1'] or ['false','0'] (case insensitive)."}), 400
 
         if isLatest:
+            echo_window = request.args.get("from") is not None or request.args.get("to") is not None
             if feed is not None and from_arg is None:
                 #the last post is found by its batch; the default 1-hour window would hide it after an hour without posts
                 filter_statements.remove(from_filter)
@@ -302,8 +304,8 @@ def get_crafts():
     return jsonify({
         "status": "Success",
         **feed_fields(feed),
-        "from": created_from.isoformat(),
-        "to": created_to.isoformat(),
+        "from": created_from.isoformat() if echo_window else None,
+        "to": created_to.isoformat() if echo_window else None,
         "data": data
     })
 

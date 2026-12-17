@@ -46,8 +46,12 @@ ul { list-style: none; }
 :root { --banner-h: 0px; }
 .app { display: grid; grid-template-columns: 200px minmax(0, 1fr); min-height: calc(100vh - var(--banner-h)); }
 /* Feed-stopped banner: full width, stays at the top while scrolling, closable */
-.banner { position: sticky; top: 0; z-index: 30; display: flex; align-items: center; gap: 12px; padding: 9px 16px; background: #3a1616; border-bottom: 1px solid var(--bad); color: #fde2e2; font-size: 13px; }
+.banners { position: sticky; top: 0; z-index: 30; }
+.banner { display: flex; align-items: center; gap: 12px; padding: 9px 16px; background: #3a1616; border-bottom: 1px solid var(--bad); color: #fde2e2; font-size: 13px; }
 .banner span { flex: 1; }
+/* idle pause: a calm notice, not a warning */
+.banner.paused { background: var(--surface); border-bottom: 1px solid var(--accent); color: var(--muted); padding: 6px 16px; }
+.banner.paused b { color: var(--text); }
 .banner b { color: #fff; }
 .banner-x { flex: none; width: 28px; height: 28px; background: transparent; border: 0; color: #fde2e2; font-size: 20px; line-height: 1; }
 .banner-x:hover { background: rgba(255, 255, 255, 0.1); }

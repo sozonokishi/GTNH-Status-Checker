@@ -467,12 +467,15 @@ def sparkline_points(keys):
     return value
 
 
-def list_inventory(params, only_craftable, include_empty_arg_allowed, keys=None, exclude=None, sparkline=False):
+def list_inventory(params, only_craftable, include_empty_arg_allowed, keys=None, exclude=None, sparkline=False, keys_only=False):
     """The shared read behind GET /inventory, GET /craftables and POST /inventory/query. `params` maps parameter names to
     strings (request.args, or the POST body after query_inventory turned numbers and bools into their string forms).
     `keys`: only these item_keys (include_empty then defaults to true, and the reply lists `missing`). `exclude`: these
     item_keys are left out before total and paging. `sparkline` (needs keys): page 1 also carries `points` and `points_until`
-    for every requested key, whatever the paging, sort and filters; later pages leave them out."""
+    for every requested key, whatever the paging, sort and filters; later pages leave them out.
+    `keys_only`: no items; the reply is {status, updated_at, total, matched_keys} where matched_keys are all distinct item_keys
+    matching the filters (not paged). `total` counts ROWS (e.g. NBT variants), not distinct keys, so it can be
+    larger than len(matched_keys). Needs a non-empty `keys`, so it can never dump the whole snapshot."""
     page, err = params_int(params, "page", 1)
     if err:
         return err
@@ -522,6 +525,8 @@ def list_inventory(params, only_craftable, include_empty_arg_allowed, keys=None,
     reply = {"status":"Success", "updated_at": None, "total": 0, "page": page, "page_size": page_size, "items": []}
     if keys is not None:
         reply["missing"] = list(keys) #nothing is in stock when there is no snapshot, so every key is missing
+    if keys_only:
+        reply = {"status":"Success", "updated_at": None, "total": 0, "matched_keys": []}
     def finish():
         if sparkline and page == 1: #the points cover every requested key, so one page carries them; later pages skip the work
             reply["points"], reply["points_until"] = sparkline_points(keys)
@@ -555,6 +560,9 @@ def list_inventory(params, only_craftable, include_empty_arg_allowed, keys=None,
 
     query = InventoryItem.query.filter(*filters)
     reply["total"] = query.count()
+    if keys_only:
+        reply["matched_keys"] = [row[0] for row in query.with_entities(InventoryItem.item_key).distinct().order_by(InventoryItem.item_key)]
+        return finish()
     if keys is not None: #independent of kind, search and include_empty: has the key a row in this snapshot at all?
         present = {row[0] for row in db.session.query(InventoryItem.item_key).filter(
             InventoryItem.snapshot_id == current.id, InventoryItem.item_key.in_(keys)).distinct()}
@@ -675,6 +683,15 @@ def query_inventory():
         sparkline = False
     if not isinstance(sparkline, bool):
         return error_reply("'sparkline' must be true or false.", 400)
+    keys_only = body.get("keys_only")
+    if keys_only is None: #null counts as absent
+        keys_only = False
+    if not isinstance(keys_only, bool):
+        return error_reply("'keys_only' must be true or false.", 400)
+    if keys_only and not keys:
+        return error_reply("'keys_only' needs a non-empty 'keys' list.", 400)
+    if keys_only and sparkline:
+        return error_reply("'keys_only' cannot be combined with 'sparkline'.", 400)
     if sparkline and keys is None:
         return error_reply("'sparkline' needs 'keys': the points are for the listed item_keys only.", 400)
 
@@ -691,7 +708,7 @@ def query_inventory():
         elif name in ("page", "page_size", "change_hours"):
             value = "?" #a JSON bool is not a number
         params[name] = value
-    return list_inventory(params, only_craftable=False, include_empty_arg_allowed=True, keys=keys, exclude=exclude, sparkline=sparkline)
+    return list_inventory(params, only_craftable=False, include_empty_arg_allowed=True, keys=keys, exclude=exclude, sparkline=sparkline, keys_only=keys_only)
 
 
 def history_days():

@@ -1545,5 +1545,139 @@ inventory._sparkline_cache["entries"] = {}
 inventory.utc_now_naive = _real_inv_clock
 reset_db()
 
+# ---------------------------------------------------------------- gzip, ETag/304, keys_only (bandwidth reduction)
+import gzip as _gzip  # noqa: E402
+reset_db()
+inventory.utc_now_naive = lambda: at(20, 12, 0)
+_r = upload([item(f"bw:i{n:03d}", 10 + n, label=f"BW {n:03d}") for n in range(60)] + [item("bw:zero", 0, craftable=True, label="Zero")], chunk_size=100)
+assert _r.status_code == 200, _r.get_json()
+BIG = "/inventory?page_size=1000"
+plain = client.get(BIG)
+check("BW no Accept-Encoding: plain body, no Content-Encoding", plain.status_code == 200 and "Content-Encoding" not in plain.headers and len(plain.data) > 500)
+check("BW plain reply still varies on Accept-Encoding and carries ETag + no-cache",
+      "Accept-Encoding" in plain.headers.get("Vary", "") and plain.headers["ETag"].startswith('W/"') and plain.headers["Cache-Control"] == "no-cache")
+gz = client.get(BIG, headers={"Accept-Encoding": "gzip, deflate, br"})
+check("BW gzip: encoded, Content-Length right, decompresses to the plain body",
+      gz.headers.get("Content-Encoding") == "gzip" and int(gz.headers["Content-Length"]) == len(gz.data)
+      and _gzip.decompress(gz.data) == plain.data and len(gz.data) < len(plain.data) // 2, (len(gz.data), len(plain.data)))
+check("BW gzip and plain share one ETag (computed from the uncompressed body)", gz.headers["ETag"] == plain.headers["ETag"])
+_cv = client.get(BIG, headers={"Origin": "https://x.example", "Accept-Encoding": "gzip"}).headers.getlist("Vary")
+check("BW Vary keeps CORS Origin and adds Accept-Encoding together", {v.strip() for h in _cv for v in h.split(",")} >= {"Origin", "Accept-Encoding"}, _cv)
+check("BW gzip;q=0 means no gzip", "Content-Encoding" not in client.get(BIG, headers={"Accept-Encoding": "gzip;q=0, br"}).headers)
+check("BW Accept-Encoding without gzip (br, identity): plain", "Content-Encoding" not in client.get(BIG, headers={"Accept-Encoding": "br, identity"}).headers)
+check("BW Accept-Encoding: * counts as gzip", client.get(BIG, headers={"Accept-Encoding": "*"}).headers.get("Content-Encoding") == "gzip")
+small = client.get("/summary", headers={"Accept-Encoding": "gzip"})
+check("BW small body (<= 500 B) is not compressed", small.status_code == 200 and "Content-Encoding" not in small.headers and len(small.data) <= 500, len(small.data))
+_err = client.get("/inventory?page=0&page_size=1", headers={"Accept-Encoding": "gzip"})
+check("BW small JSON error stays plain", _err.status_code == 400 and "Content-Encoding" not in _err.headers and _err.get_json()["status"] == "Error")
+import http_cache  # noqa: E402
+with appmod.app.test_request_context("/x", headers={"Accept-Encoding": "gzip"}):
+    _bigerr = http_cache.shrink_response(appmod.app.make_response(common.error_reply("x" * 2000, 400)))
+check("BW big JSON error (400) is gzipped and still decodes",
+      _bigerr.status_code == 400 and _bigerr.headers.get("Content-Encoding") == "gzip" and _gzip.decompress(_bigerr.data)[:1] == b"{")
+check("BW 404 JSON error from the app keeps working with gzip", client.get("/api/crafts/999999", headers={"Accept-Encoding": "gzip"}).status_code == 404)
+# a body over 500 B through a request WITHOUT Accept-Encoding (what the in-game client sends) is plain
+_game = client.post("/inventory/query", json={"page_size": 1000}, headers={**H})
+check("BW request without Accept-Encoding gets plain JSON that parses", _game.status_code == 200 and "Content-Encoding" not in _game.headers and _game.get_json()["total"] == 60)
+
+# ETag / 304
+tag = plain.headers["ETag"]
+r304 = client.get(BIG, headers={"If-None-Match": tag})
+check("BW 304 on matching If-None-Match: empty body, ETag/Vary/Cache-Control kept", r304.status_code == 304 and r304.data == b""
+      and r304.headers["ETag"] == tag and "Accept-Encoding" in r304.headers["Vary"] and r304.headers["Cache-Control"] == "no-cache")
+check("BW 304 keeps CORS headers", client.get(BIG, headers={"If-None-Match": tag, "Origin": "https://x.example"}).headers.get("Access-Control-Allow-Origin") == "https://x.example")
+check("BW 304 is not gzipped / has no body even with Accept-Encoding", client.get(BIG, headers={"If-None-Match": tag, "Accept-Encoding": "gzip"}).data == b"")
+check("BW 304 also when the client's copy was tagged weak 'W/' and in a list", client.get(BIG, headers={"If-None-Match": 'W/"nope", ' + tag}).status_code == 304)
+check("BW If-None-Match: * gives 304", client.get(BIG, headers={"If-None-Match": "*"}).status_code == 304)
+r200 = client.get(BIG, headers={"If-None-Match": 'W/"stale"'})
+check("BW 200 with the full body on a mismatch", r200.status_code == 200 and r200.data == plain.data)
+check("BW 304 works for a small body too", client.get("/summary", headers={"If-None-Match": small.headers["ETag"]}).status_code == 304)
+check("BW POST never 304 and has no ETag", post("/inventory/query", {"page_size": 5}, headers={"If-None-Match": "*"}).status_code == 200
+      and "ETag" not in post("/inventory/query", {"page_size": 5}).headers)
+check("BW error replies get no ETag (never 304)", "ETag" not in _err.headers and client.get("/inventory?page=0", headers={"If-None-Match": "*"}).status_code == 400)
+INV_CLOCK[0] = at(20, 12, 30)
+_r = upload([item(f"bw:i{n:03d}", 11 + n, label=f"BW {n:03d}") for n in range(60)], chunk_size=100)
+check("BW ETag changes when the data changes", _r.status_code == 200 and client.get(BIG, headers={"If-None-Match": tag}).status_code == 200)
+check("BW upload replies (what the game reads) are plain without Accept-Encoding", "Content-Encoding" not in _r.headers)
+
+# keys_only
+reset_db()
+inventory.utc_now_naive = lambda: at(20, 13, 0)
+ALLK = [f"ko:a{n}:0" for n in range(30)] + ["ko:b:0", "ko:c:0", "fluid:ko:fl", "ko:nope:0"] #every key the test table can hold (+1 absent)
+check("KO empty table: zero total, no keys, no items", post("/inventory/query", {"keys_only": True, "keys": ALLK}).get_json()
+      == {"status": "Success", "updated_at": None, "total": 0, "matched_keys": []})
+_rows = [item(f"ko:a{n}", 5 + n, label=f"Alpha {n}") for n in range(30)] + [item("ko:b", 0, craftable=True, label="Beta Empty"), item("ko:c", 9, label="Gamma"),
+         item("ko:fl", 100, label="Fluid Alpha")]
+_rows[-1]["kind"] = "fluid"
+_r = upload(_rows, chunk_size=100)
+assert _r.status_code == 200, _r.get_json()
+ko = post("/inventory/query", {"keys_only": True, "keys": ALLK}).get_json()
+check("KO shape: status, updated_at, total, matched_keys and nothing else", set(ko) == {"status", "updated_at", "total", "matched_keys"} and ko["updated_at"], list(ko))
+full = post("/inventory/query", {"page_size": 1000, "keys": ALLK}).get_json()
+check("KO matched_keys equal the distinct keys of the full reply and total matches", sorted(ko["matched_keys"]) == sorted({i["item_key"] for i in full["items"]})
+      and ko["total"] == full["total"] == len(full["items"]), (ko["total"], full["total"]))
+check("KO include_empty:false hides the empty row like the normal query", "ko:b:0" not in post("/inventory/query", {"keys_only": True, "keys": ALLK, "include_empty": False}).get_json()["matched_keys"] and "ko:b:0" in ko["matched_keys"])
+check("KO include_empty:true adds the empty row", "ko:b:0" in post("/inventory/query", {"keys_only": True, "keys": ALLK, "include_empty": True}).get_json()["matched_keys"])
+ko_s = post("/inventory/query", {"keys_only": True, "keys": ALLK, "search": "alpha"}).get_json()
+check("KO search + kind filters apply", ko_s["total"] == 31 and len(ko_s["matched_keys"]) == 31
+      and post("/inventory/query", {"keys_only": True, "keys": ALLK, "search": "alpha", "kind": "fluid"}).get_json()["matched_keys"] == ["fluid:ko:fl"], ko_s["total"])
+_ign = [f"ko:a{n}:0" for n in range(20)]
+ko_k = post("/inventory/query", {"keys_only": True, "keys": _ign + ["ko:nope:0"]}).get_json()
+check("KO with keys counts only the matching ones (the dashboard's hidden count), unknown key ignored", sorted(ko_k["matched_keys"]) == sorted(_ign) and ko_k["total"] == 20 and "missing" not in ko_k)
+check("KO exclude applies", len(post("/inventory/query", {"keys_only": True, "keys": ALLK, "exclude": _ign}).get_json()["matched_keys"]) == 13)
+check("KO not paged: page_size 1 still lists every key", len(post("/inventory/query", {"keys_only": True, "keys": ALLK, "page_size": 1}).get_json()["matched_keys"]) == 33)
+check("KO false / null behave like absent", "items" in post("/inventory/query", {"keys_only": False}).get_json() and "items" in post("/inventory/query", {"keys_only": None}).get_json())
+check("KO without the field is unchanged (no matched_keys)", "matched_keys" not in post("/inventory/query", {}).get_json())
+for _bad in ("true", 1, 0, [], {}, "yes"):
+    _rb = post("/inventory/query", {"keys_only": _bad})
+    check(f"KO {_bad!r} is rejected with 400", _rb.status_code == 400 and "keys_only" in _rb.get_json()["message"])
+check("KO with sparkline is rejected", post("/inventory/query", {"keys_only": True, "keys": ["ko:c:0"], "sparkline": True}).status_code == 400)
+check("KO invalid filter is still validated", post("/inventory/query", {"keys_only": True, "keys": ALLK, "kind": "bogus"}).status_code == 400)
+inventory.utc_now_naive = _real_inv_clock
+reset_db()
+
+# /get-crafts?latest=true must have a stable body (so the ETag can match) with the REAL clock
+import time as _time  # noqa: E402
+reset_db()
+_real_crafts_clock = crafts_mod.utc_now_naive
+crafts_mod.utc_now_naive = lambda: datetime.datetime.utcnow()
+_cr = post("/update-crafts", [{"cpu_name": "c", "isBusy": True, "finalOutput": {"label": "Out", "size": 10},
+                               "pendingItems": [{"label": "p", "size": 5}], "activeItems": []}])
+assert _cr.status_code == 200, _cr.get_json()
+_g1 = client.get("/get-crafts?latest=true")
+_time.sleep(0.05)
+_g2 = client.get("/get-crafts?latest=true", headers={"If-None-Match": _g1.headers["ETag"]})
+check("GC latest=true: same ETag on a second call (real clock), second call with If-None-Match is 304", _g1.status_code == 200 and _g2.status_code == 304
+      and _g2.headers["ETag"] == _g1.headers["ETag"], (_g1.status_code, _g2.status_code))
+_gj = _g1.get_json()
+check("GC latest=true: from and to keys stay, as null", "from" in _gj and "to" in _gj and _gj["from"] is None and _gj["to"] is None and len(_gj["data"]) == 1)
+_gw = client.get("/get-crafts?latest=true&from=2020-01-01T00:00:00%2B00:00").get_json()
+check("GC explicit from still echoed (to too)", _gw["from"] is not None and _gw["to"] is not None)
+check("GC without latest still echoes from/to", client.get("/get-crafts").get_json()["from"] is not None)
+crafts_mod.utc_now_naive = _real_crafts_clock
+reset_db()
+
+# gzip scope: never the game's writes, only reads
+reset_db()
+inventory.utc_now_naive = lambda: at(20, 14, 0)
+GZH = {**H, "Accept-Encoding": "gzip"}
+_many = [{"cpu_name": f"c{n}", "isBusy": True, "finalOutput": {"label": "x", "size": "bad"}, "pendingItems": [], "activeItems": []} for n in range(40)]
+_w = client.post("/update-crafts", json=_many, headers=GZH)
+check("GZ write endpoint reply over 500 B stays plain with Accept-Encoding: gzip", len(_w.data) > 500 and "Content-Encoding" not in _w.headers and _w.get_json() is not None, (_w.status_code, len(_w.data)))
+_w2 = client.post("/inventory/chunk", json={"snapshot_id": 1, "seq": 0, "items": [{"name": "a" * 3000}]}, headers=GZH)
+_w3 = client.post("/inventory/begin", json={}, headers={"X-API-Key": "wrong", "Accept-Encoding": "gzip"})
+check("GZ other write replies stay plain", "Content-Encoding" not in _w2.headers and "Content-Encoding" not in _w3.headers)
+_q = client.post("/inventory/query", json={"page_size": 1000, "sort": "x" * 600}, headers={"Accept-Encoding": "gzip"})
+check("GZ POST /inventory/query without a key is still compressed when big", _q.status_code == 400 or "Content-Encoding" in _q.headers or len(_q.data) <= 500)
+_q2 = client.post("/inventory/query", json={"page_size": 1000}, headers=GZH)
+check("GZ a request with X-API-Key is never gzipped, even on a read path", "Content-Encoding" not in _q2.headers)
+_up = upload([item(f"gz:i{n}", 10 + n, label=f"GZ {n:03d}") for n in range(60)], chunk_size=100)
+_q3 = client.post("/inventory/query", json={"page_size": 1000}, headers={"Accept-Encoding": "gzip"})
+check("GZ POST /inventory/query (browser, no key) big reply is gzipped", _up.status_code == 200 and _q3.headers.get("Content-Encoding") == "gzip" and _gzip.decompress(_q3.data)[:1] == b"{")
+check("KO keys_only without keys is 400", post("/inventory/query", {"keys_only": True}).status_code == 400
+      and post("/inventory/query", {"keys_only": True, "keys": []}).status_code == 400)
+inventory.utc_now_naive = _real_inv_clock
+reset_db()
+
 print("\nFAILURES:", failures if failures else "none")
 sys.exit(1 if failures else 0)

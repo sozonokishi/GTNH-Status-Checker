@@ -1,12 +1,15 @@
 // Typed access to the backend (read-only GETs) and the small polling hooks built on it.
 import { useEffect, useRef, useState } from 'react'
 import type { CraftDetailResponse } from './types'
+import { idle, useIdle } from './idle'
+import { pollPlan } from './pollPlan'
 
 export const API_BASE: string = (import.meta.env.VITE_API_BASE || 'https://gtnh-status-checker.onrender.com').replace(/\/+$/, '')
 
 // Render's free tier can take close to a minute to wake up, so allow that long before giving up.
 const TIMEOUT_MS = 60_000
 const RETRY_MS = 15_000 // after a failed poll
+const DEDUPE_MS = 10_000 // a craft detail fetched this recently is not fetched again by a tick refresh
 
 export class ApiError extends Error {
   status: number | null // null: the request never got an answer (offline, timeout, CORS, DNS)
@@ -70,15 +73,16 @@ interface PollState<T> {
   okPath: string | null // the path `data` belongs to
 }
 
-// Fetches `path` now, then every `everyMs` (null: once). Pauses while the tab is hidden and refetches when it
-// comes back. `path` null: does nothing. The last good data stays put when a refetch fails.
-export function usePoll<T>(path: string | null, everyMs: number | null): Poll<T> {
-  return usePollWith<T>(path, (signal) => getJson<T>(path!, signal), everyMs)
+// Fetches `path` now, then every `everyMs` (null: once). Pauses while the tab is hidden. While the user is idle
+// (see idle.ts) it polls every `idleEveryMs` instead, or pauses if that is null; any input refetches once.
+// A one-shot request is never idle-paused. `path` null: does nothing. The last good data stays put when a refetch fails.
+export function usePoll<T>(path: string | null, everyMs: number | null, idleEveryMs: number | null = null): Poll<T> {
+  return usePollWith<T>(path, (signal) => getJson<T>(path!, signal), everyMs, idleEveryMs)
 }
 
 // Same, for any request: `id` says "this is the same request" (a new id fetches again and marks the old data
 // stale), `fetcher` makes it. Only `id` is compared; the newest fetcher is the one used.
-export function usePollWith<T>(id: string | null, fetcher: (signal: AbortSignal) => Promise<T>, everyMs: number | null): Poll<T> {
+export function usePollWith<T>(id: string | null, fetcher: (signal: AbortSignal) => Promise<T>, everyMs: number | null, idleEveryMs: number | null = null): Poll<T> {
   const path = id
   const fetchRef = useRef(fetcher)
   useEffect(() => {
@@ -91,8 +95,9 @@ export function usePollWith<T>(id: string | null, fetcher: (signal: AbortSignal)
     let inflight = false
     let retry: number | undefined
     const ctrl = new AbortController()
+    const plan = () => pollPlan({ idle: idle.getState().paused, hidden: document.visibilityState === 'hidden', everyMs, idleEveryMs })
     const run = async () => {
-      if (inflight || document.visibilityState === 'hidden') return
+      if (inflight || !plan().run) return
       clearTimeout(retry)
       inflight = true
       try {
@@ -102,27 +107,43 @@ export function usePollWith<T>(id: string | null, fetcher: (signal: AbortSignal)
         if (alive) {
           setS((p) => ({ ...p, error: e instanceof ApiError ? e : new ApiError(null, 'Request failed'), donePath: path }))
           // a polled feed retries sooner than its normal interval after a failure
-          if (everyMs) retry = window.setTimeout(run, Math.min(everyMs, RETRY_MS))
+          const every = plan().intervalMs
+          if (every) retry = window.setTimeout(run, Math.min(every, RETRY_MS))
         }
       } finally {
         inflight = false
       }
     }
     void run()
-    const id = everyMs ? setInterval(run, everyMs) : undefined
+    let timer: ReturnType<typeof setInterval> | undefined
+    const setTimer = () => {
+      clearInterval(timer)
+      const every = plan().intervalMs
+      timer = every ? setInterval(run, every) : undefined
+    }
+    setTimer()
     const onVisible = () => {
       if (document.visibilityState === 'visible') void run()
     }
     // a one-shot request (everyMs null) has nothing to refresh when the tab comes back
     if (everyMs) document.addEventListener('visibilitychange', onVisible)
+    // idle on/off: switch to the idle (or normal) interval; on resume also refetch once (the store notifies once per
+    // change, not once per input event)
+    const offIdle = everyMs
+      ? idle.subscribe(() => {
+          setTimer()
+          if (!idle.getState().paused) void run()
+        })
+      : undefined
     return () => {
       alive = false
       ctrl.abort()
-      clearInterval(id)
+      clearInterval(timer)
       clearTimeout(retry)
       document.removeEventListener('visibilitychange', onVisible)
+      offIdle?.()
     }
-  }, [path, everyMs])
+  }, [path, everyMs, idleEveryMs])
   const current = s.donePath === path
   return {
     data: s.data,
@@ -142,13 +163,22 @@ export function useCraftDetails(ids: number[], tick: string | null) {
   const have = useRef<Set<number>>(new Set()) // ids with a detail in hand
   const lastTick = useRef<string | null | undefined>(undefined)
   const key = ids.join(',')
+  const fetchedAt = useRef<Map<number, number>>(new Map()) // when each id's detail last arrived
+  const wasPaused = useRef(false)
+  const { paused } = useIdle() // while idle nothing is fetched; resuming refreshes every listed id
   useEffect(() => {
+    const resumed = wasPaused.current && !paused
+    wasPaused.current = paused
+    if (paused) return
     const list = key === '' ? [] : key.split(',').map(Number)
     // A new id list fetches only the ids not held yet; a new craft post (tick) refreshes all of them.
     have.current = new Set([...have.current].filter((id) => list.includes(id)))
-    const refresh = lastTick.current !== tick
+    const tickChanged = lastTick.current !== tick
     lastTick.current = tick
-    const queue = refresh ? [...list] : list.filter((id) => !have.current.has(id))
+    // A resume refreshes everything. The craft post that usually follows it right away (new tick) must not fetch the
+    // same ids again: ids that arrived in the last DEDUPE_MS are skipped for a tick refresh.
+    const recent = (id: number) => Date.now() - (fetchedAt.current.get(id) ?? 0) < DEDUPE_MS
+    const queue = resumed ? [...list] : tickChanged ? list.filter((id) => !have.current.has(id) || !recent(id)) : list.filter((id) => !have.current.has(id))
     if (queue.length === 0) return
     let alive = true
     const ctrl = new AbortController()
@@ -159,6 +189,7 @@ export function useCraftDetails(ids: number[], tick: string | null) {
           const d = await getJson<CraftDetailResponse>(`/api/crafts/${id}`, ctrl.signal)
           if (!alive) return
           have.current.add(id)
+          fetchedAt.current.set(id, Date.now())
           // keep only the ids still listed (plus this one), so the cache doesn't grow all session
           setDetails((p) => Object.fromEntries([...Object.entries(p).filter(([k]) => list.includes(Number(k))), [id, d]]))
           setFailed((p) => {
@@ -178,7 +209,7 @@ export function useCraftDetails(ids: number[], tick: string | null) {
       alive = false
       ctrl.abort()
     }
-  }, [key, tick])
+  }, [key, tick, paused])
   // Anything no longer listed is dropped from what the caller sees.
   const listed = new Set(ids)
   return {

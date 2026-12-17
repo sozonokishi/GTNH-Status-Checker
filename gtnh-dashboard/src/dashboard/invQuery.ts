@@ -15,6 +15,7 @@ export function chunk<T>(list: T[], n: number): T[][] {
 export function queryByKeys(base: InventoryQueryBody, keys: string[], signal: AbortSignal): Promise<InventoryResponse[]> {
   const one = async (k: string[]): Promise<InventoryResponse> => {
     const first = await postJson<InventoryResponse>('/inventory/query', { ...base, keys: k, page: 1 }, signal)
+    if (base.keys_only && Array.isArray(first.matched_keys)) return { ...first, items: [] } // new server: keys only, nothing to page
     const items = [...first.items]
     for (let page = 2; items.length < first.total && page <= 20; page++) {
       const more = await postJson<InventoryResponse>('/inventory/query', { ...base, keys: k, page }, signal)

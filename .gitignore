@@ -3,3 +3,7 @@ probe*
 
 # Owner's full icon export (182k files); not for git
 image/
+
+# Python
+__pycache__/
+*.pyc

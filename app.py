@@ -4,6 +4,7 @@ import os
 
 from extensions import db
 from common import error_reply
+from http_cache import shrink_response
 import models #registers the tables with db before create_all
 from crafts import crafts_bp
 from inventory import inventory_bp
@@ -35,6 +36,10 @@ def reject_oversized_body():
     limit = app.config["MAX_CONTENT_LENGTH"]
     if request.content_length is not None and request.content_length > limit:
         return error_reply("Request body too large (limit 2 MB).", 413)
+
+
+#gzip and ETag/304 for JSON replies (less outbound traffic; the host bills bytes sent)
+app.after_request(shrink_response)
 
 
 #Flask's own 413 page is HTML; the script and dashboard expect JSON.
