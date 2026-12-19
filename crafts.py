@@ -1,6 +1,5 @@
 from flask import Blueprint, request, jsonify, current_app
 from sqlalchemy import delete, false
-from sqlalchemy.orm import selectinload
 from datetime import datetime, UTC, timedelta
 import json
 
@@ -160,8 +159,11 @@ def update_crafts():
             .filter(Crafts.created_time >= chain_start)\
             .order_by(Crafts.id.desc()).first()
         if last_same_craft_row:
-            last_pending_tuple = tuple(sorted([p.pending_label, p.pending_size] for p in last_same_craft_row.pending))
-            last_active_tuple = tuple(sorted([a.active_label, a.active_size] for a in last_same_craft_row.active))
+            #only the label and size columns, not whole sub-item rows (2026-12-17: the rows were ~93% of what a post read)
+            last_pending_tuple = tuple(sorted([label, size] for label, size in db.session.query(
+                PendingItems.pending_label, PendingItems.pending_size).filter(PendingItems.craft_id == last_same_craft_row.id)))
+            last_active_tuple = tuple(sorted([label, size] for label, size in db.session.query(
+                ActiveItems.active_label, ActiveItems.active_size).filter(ActiveItems.craft_id == last_same_craft_row.id)))
             pending_tuple = tuple(sorted([p["label"], p["size"]] for p in cpu["pendingItems"]))
             active_tuple = tuple(sorted([a["label"], a["size"]] for a in cpu["activeItems"]))
             if last_pending_tuple == pending_tuple and active_tuple == last_active_tuple:
@@ -329,43 +331,77 @@ def get_completed_crafts():
     })
 
 
+UNCHANGED_FIRST_BLOCK = 20 #earlier posts read per round trip; doubles each time, up to the maximum
+UNCHANGED_MAX_BLOCK = 200 #fewer round trips for a craft stuck for hours (a 3 h walk of ~180 posts: 20+40+80+160 = 4 blocks, was 5)
+
+
 def unchanged_minutes(craft):
     """For each sub-item of this craft: how many minutes its amount has stayed the same, walking back through the
-    earlier posts of the same craft (same label, posts at most 70 s apart). Returns {("pending"|"active", label): minutes}."""
-    rows = Crafts.query.options(selectinload(Crafts.pending), selectinload(Crafts.active))\
-        .filter(Crafts.final_label == craft.final_label,
-                Crafts.created_time < craft.created_time,
-                Crafts.created_time >= craft.created_time - BLOCKER_LOOKBACK)\
-        .order_by(Crafts.created_time.desc(), Crafts.id.desc()).all()
-    chain = [craft]
-    for row in rows:
-        last = chain[-1]
-        if row.created_time >= last.created_time:
-            continue #another CPU on the same label in the same post
-        if last.created_time - row.created_time > CHAIN_GAP:
-            break
-        chain.append(row)
-
-    def amounts(row, kind):
+    earlier posts of the same craft (same label, posts at most 70 s apart). Returns {("pending"|"active", label): minutes}.
+    Reads only (id, time) of the earlier posts and (label, size) of their sub-items, a block of posts at a time, and stops
+    as soon as every sub-item has met a post where its amount differed (2026-12-17: it used to load every post of the last
+    3 hours with all its sub-items as ORM rows, ~1.7 to 3.6 MB per call)."""
+    def amounts(pairs):
         #two stacks with the same label in one craft are summed (labels are what the dashboard shows)
         totals = {}
-        pairs = [(p.pending_label, p.pending_size) for p in row.pending] if kind == "pending" else                 [(a.active_label, a.active_size) for a in row.active]
         for label, size in pairs:
             totals[label] = totals.get(label, 0) + size
         return totals
 
+    current = {"pending": amounts((p.pending_label, p.pending_size) for p in craft.pending),
+               "active": amounts((a.active_label, a.active_size) for a in craft.active)}
+    #(kind, label) -> its amount, while the walk back has not yet met a post where it differed
+    open_items = {(kind, label): size for kind in ("pending", "active") for label, size in current[kind].items()}
+    since = {key: craft.created_time for key in open_items}
+
+    last_time, cursor, block = craft.created_time, craft.created_time, UNCHANGED_FIRST_BLOCK
+    while open_items:
+        #a strict "<" on the time continues after a block: rows left over at the same time are other CPUs in a post
+        #already in the chain, which the walk skips anyway
+        posts = db.session.query(Crafts.id, Crafts.created_time)\
+            .filter(Crafts.final_label == craft.final_label,
+                    Crafts.created_time < cursor,
+                    Crafts.created_time >= craft.created_time - BLOCKER_LOOKBACK)\
+            .order_by(Crafts.created_time.desc(), Crafts.id.desc()).limit(block).all()
+        if not posts:
+            break
+        cursor = posts[-1].created_time
+        chain, ended = [], False
+        for post_id, post_time in posts:
+            if post_time >= last_time:
+                continue #another CPU on the same label in the same post
+            if last_time - post_time > CHAIN_GAP:
+                ended = True
+                break
+            chain.append((post_id, post_time))
+            last_time = post_time
+        if chain:
+            ids = [post_id for post_id, _ in chain]
+            earlier = {post_id: {"pending": [], "active": []} for post_id in ids}
+            for post_id, label, size in db.session.query(PendingItems.craft_id, PendingItems.pending_label, PendingItems.pending_size)\
+                    .filter(PendingItems.craft_id.in_(ids)):
+                earlier[post_id]["pending"].append((label, size))
+            for post_id, label, size in db.session.query(ActiveItems.craft_id, ActiveItems.active_label, ActiveItems.active_size)\
+                    .filter(ActiveItems.craft_id.in_(ids)):
+                earlier[post_id]["active"].append((label, size))
+            for post_id, post_time in chain:
+                totals = {kind: amounts(earlier[post_id][kind]) for kind in ("pending", "active")}
+                for key in list(open_items):
+                    kind, label = key
+                    if totals[kind].get(label) != open_items[key]:
+                        del open_items[key] #its walk ends here
+                    else:
+                        since[key] = post_time
+        if ended or len(posts) < block:
+            break
+        block = min(block * 2, UNCHANGED_MAX_BLOCK)
+
     result = {}
     for kind in ("pending", "active"):
-        current = amounts(craft, kind)
-        for label, size in current.items():
-            since = craft.created_time
-            for earlier in chain[1:]:
-                if amounts(earlier, kind).get(label) != size:
-                    break
-                since = earlier.created_time
+        for label in current[kind]:
             #rounded, not floored: posts come every ~60 s give or take, so 5 stuck posts can span 299 s; flooring
             #would show 4 minutes and the blocker (minutes >= threshold) would never be flagged
-            result[(kind, label)] = round((craft.created_time - since).total_seconds() / 60)
+            result[(kind, label)] = round((craft.created_time - since[(kind, label)]).total_seconds() / 60)
     return result
 
 

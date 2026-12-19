@@ -1169,6 +1169,30 @@ INV_CLOCK[0] = at(16, 10, 30)
 _c = client.get("/inventory?change_hours=24").get_json()["changes"]
 check("B4 ...24 h later the 10:00 point is in reach (before 1000)", _c["mod:iron:0"] == {"before": 1000, "pct": -86.0}, _c["mod:iron:0"])
 INV_CLOCK[0] = at(15, 12, 25)
+# the full pass (sort=change) is cached per (snapshot, hourly point): it must never answer a plain page after a new snapshot
+inventory._changes_cache.clear()
+with appmod.app.app_context():
+    _pt_before = inventory.changes_point(1)
+_j = client.get("/inventory?change_hours=1&sort=change&page_size=50").get_json()
+check("B4 full pass cached: iron -80 % against the 700 point", _j["changes"]["mod:iron:0"] == {"before": 700, "pct": -80.0}
+      and 1 in inventory._changes_cache, _j["changes"]["mod:iron:0"])
+upload_at(at(15, 12, 27), stock(**{**LATER, "iron": 70}))
+INV_CLOCK[0] = at(15, 12, 28)
+with appmod.app.app_context():
+    check("B4 (setup) the hourly point did not move, so only the snapshot id differs", inventory.changes_point(1) == _pt_before)
+check("B4 a plain page after a new snapshot shows the NEW pct, not the full pass cached for the old snapshot",
+      client.get("/inventory?change_hours=1").get_json()["changes"]["mod:iron:0"] == {"before": 700, "pct": -90.0})
+check("B4 ...and so does sort=change", client.get("/inventory?change_hours=1&sort=change&page_size=50").get_json()["changes"]["mod:iron:0"]
+      == {"before": 700, "pct": -90.0})
+# the per-page cache stays bounded: 10 distinct key sets, at most PAGE_CHANGES_SETS tuple keys kept
+inventory._changes_cache.clear()
+for _pg in range(1, 11):
+    client.get(f"/inventory?change_hours=1&page_size=2&page={_pg}")
+_tuple_keys = [k for k in inventory._changes_cache if isinstance(k, tuple)]
+check("B4 page cache bounded: 10 distinct page sets leave at most PAGE_CHANGES_SETS tuple keys (and some)",
+      0 < len(_tuple_keys) <= inventory.PAGE_CHANGES_SETS, len(_tuple_keys))
+_last = tuple(i["item_key"] for i in client.get("/inventory?change_hours=1&page_size=2&page=10").get_json()["items"])
+check("B4 ...and the newest page is among those kept", any(k[2] == _last for k in _tuple_keys), _last)
 
 # plain_label: formatting codes are ignored by search and A-Z sort; the label itself is returned unchanged
 check("B4 plain_text strips codes; a label of only codes keeps no plain_label", inventory.plain_text("§5Purple §lThing§") == "Purple Thing"
@@ -1677,6 +1701,658 @@ check("GZ POST /inventory/query (browser, no key) big reply is gzipped", _up.sta
 check("KO keys_only without keys is 400", post("/inventory/query", {"keys_only": True}).status_code == 400
       and post("/inventory/query", {"keys_only": True, "keys": []}).status_code == 400)
 inventory.utc_now_naive = _real_inv_clock
+reset_db()
+
+# ---------------------------------------------------------------- DB egress fixes 1-5 (2026-12-17): the new reads must equal the old ones
+# The old implementations (HEAD eb9cb82) are copied here, and the new code is compared with them on the same data.
+import random as _random  # noqa: E402
+from sqlalchemy import event as _event, func as _func, select as _select  # noqa: E402
+from sqlalchemy.orm import aliased as _aliased, selectinload as _selectinload  # noqa: E402
+
+_H, _K, _T = models.InventoryHistory, models.InventoryLastKnown, models.InventoryTotalsHistory
+_I = models.InventoryItem
+_BASE = models.DEFAULT_BASE_ID
+td = datetime.timedelta
+
+
+def _old_known_rows(keys=None, changed_after=None):
+    k = _K
+    query = appmod.db.session.query(k.item_key, k.label, k.kind, k.size, k.t.label("at")).filter(k.base_id == _BASE)
+    if changed_after is not None:
+        query = query.filter(k.t > changed_after)
+    if keys is None:
+        return query.all()
+    if len(keys) > inventory.MANY_KEYS:
+        wanted = set(keys)
+        return [row for row in query if row.item_key in wanted]
+    return [row for part in inventory.in_parts(keys) for row in query.filter(k.item_key.in_(part))]
+
+
+def _old_sizes_as_of(moment, known, many=None):
+    sizes, changed = {}, []
+    for row in known:
+        if row.at <= moment:
+            sizes[row.item_key] = row.size
+        else:
+            changed.append(row.item_key)
+    h, newer = _H, _aliased(_H)
+    if len(changed) > (inventory.MANY_KEYS if many is None else many):
+        wanted = set(changed)
+        newest = appmod.db.session.query(h.item_key.label("key"), _func.max(h.t).label("t")).filter(
+            h.base_id == _BASE, h.t <= moment).group_by(h.item_key).subquery()
+        for key, size in appmod.db.session.query(h.item_key, h.size).join(newest, (h.item_key == newest.c.key) & (h.t == newest.c.t))\
+                .filter(h.base_id == _BASE):
+            if key in wanted:
+                sizes[key] = size
+        return sizes
+    for part in inventory.in_parts(changed):
+        newest_t = _select(_func.max(newer.t)).where(newer.base_id == h.base_id, newer.item_key == h.item_key,
+                                                      newer.t <= moment).correlate(h).scalar_subquery()
+        for key, size in appmod.db.session.query(h.item_key, h.size).filter(h.base_id == _BASE, h.item_key.in_(part), h.t == newest_t):
+            sizes[key] = size
+    return sizes
+
+
+def _old_snapshot_changes(snapshot_id, hours):
+    point = appmod.db.session.query(_func.max(_T.t)).filter(
+        _T.base_id == _BASE, _T.t <= inventory.utc_now_naive() - td(hours=hours)).scalar()
+    kinds, now_amounts = {}, {}
+    for key, kind, size in appmod.db.session.query(_I.item_key, _I.kind, _I.size).filter(_I.snapshot_id == snapshot_id):
+        kinds[key] = kind
+        now_amounts[key] = min(now_amounts.get(key, 0) + size, 2**63 - 1)
+    before = _old_sizes_as_of(point, _old_known_rows()) if point is not None else {}
+    return {key: inventory.change_of(before.get(key), now_amounts[key], kind) for key, kind in kinds.items()}
+
+
+def _old_record_history(snapshot_id, now):
+    db = appmod.db
+    last_totals = _T.query.filter_by(base_id=_BASE).order_by(_T.t.desc()).first()
+    if last_totals is not None and inventory.hour_of(last_totals.t) >= inventory.hour_of(now):
+        return False
+    current, meta, craftable_keys = {}, {}, set()
+    rows = db.session.query(_I.item_key, _I.label, _I.kind, _I.size, _I.craftable).filter(_I.snapshot_id == snapshot_id)
+    for key, label, kind, size, craftable in rows:
+        current[key] = min(current.get(key, 0) + size, 2**63 - 1)
+        meta[key] = (label, kind)
+        if craftable:
+            craftable_keys.add(key)
+    last = {row.item_key: row for row in _K.query.filter_by(base_id=_BASE)}
+    new_points = []
+    for key, size in current.items():
+        row = last.get(key)
+        label, kind = meta[key]
+        if row is None:
+            if size != 0:
+                new_points.append({"base_id": _BASE, "item_key": key, "t": now, "size": size})
+                db.session.add(_K(base_id=_BASE, item_key=key, label=label, kind=kind, size=size, t=now))
+            continue
+        if size != row.size:
+            new_points.append({"base_id": _BASE, "item_key": key, "t": now, "size": size})
+            row.size, row.t = size, now
+        row.label, row.kind = label, kind
+    for key, row in last.items():
+        if key not in current and row.size != 0:
+            new_points.append({"base_id": _BASE, "item_key": key, "t": now, "size": 0})
+            row.size, row.t = 0, now
+    if new_points:
+        db.session.execute(inventory.insert(_H), new_points)
+    db.session.add(_T(base_id=_BASE, t=now, craftables=len(craftable_keys),
+                      items_in_stock=sum(1 for k, v in current.items() if v > 0 and meta[k][1] == "item"),
+                      fluids_in_stock=sum(1 for k, v in current.items() if v > 0 and meta[k][1] == "fluid")))
+    db.session.flush()
+    inventory.prune_history(now)
+    return True
+
+
+def _old_unchanged_minutes(craft):
+    Crafts = models.Crafts
+    rows = Crafts.query.options(_selectinload(Crafts.pending), _selectinload(Crafts.active))\
+        .filter(Crafts.final_label == craft.final_label, Crafts.created_time < craft.created_time,
+                Crafts.created_time >= craft.created_time - crafts_mod.BLOCKER_LOOKBACK)\
+        .order_by(Crafts.created_time.desc(), Crafts.id.desc()).all()
+    chain = [craft]
+    for row in rows:
+        last = chain[-1]
+        if row.created_time >= last.created_time:
+            continue
+        if last.created_time - row.created_time > crafts_mod.CHAIN_GAP:
+            break
+        chain.append(row)
+
+    def amounts(row, kind):
+        totals = {}
+        pairs = [(p.pending_label, p.pending_size) for p in row.pending] if kind == "pending" else [(a.active_label, a.active_size) for a in row.active]
+        for label, size in pairs:
+            totals[label] = totals.get(label, 0) + size
+        return totals
+
+    result = {}
+    for kind in ("pending", "active"):
+        current = amounts(craft, kind)
+        for label, size in current.items():
+            since = craft.created_time
+            for earlier in chain[1:]:
+                if amounts(earlier, kind).get(label) != size:
+                    break
+                since = earlier.created_time
+            result[(kind, label)] = round((craft.created_time - since).total_seconds() / 60)
+    return result
+
+
+class _UseOld:
+    """Swap the old reads into inventory.py for the length of a with block."""
+    NAMES = ("changes_for_keys", "snapshot_changes", "sizes_as_of", "known_rows")
+
+    def __enter__(self):
+        self.saved = {n: getattr(inventory, n) for n in self.NAMES}
+        inventory.snapshot_changes = _old_snapshot_changes
+        inventory.changes_for_keys = lambda sid, hours, keys: {k: _old_snapshot_changes(sid, hours)[k] for k in keys}
+        inventory.sizes_as_of = _old_sizes_as_of
+        inventory.known_rows = _old_known_rows
+
+    def __exit__(self, *exc):
+        for n, f in self.saved.items():
+            setattr(inventory, n, f)
+
+
+def _clear_caches():
+    inventory._drops_cache.update(entry=None)
+    inventory._changes_cache.clear()
+    inventory._sparkline_cache["entries"] = {}
+
+
+def _both(fn):
+    """(new, old) results of fn(), each from cold caches."""
+    _clear_caches()
+    new = fn()
+    with _UseOld():
+        _clear_caches()
+        old = fn()
+    _clear_caches()
+    return new, old
+
+
+_STMTS = []
+
+
+def _record_sql(conn, cursor, statement, parameters, context, executemany):
+    _STMTS.append(statement)
+
+
+with appmod.app.app_context():
+    _event.listen(appmod.db.engine, "before_cursor_execute", _record_sql)
+
+_real_inv_clock2, _real_crafts_clock2 = inventory.utc_now_naive, crafts_mod.utc_now_naive
+inventory.utc_now_naive = lambda: INV_CLOCK[0]
+
+
+def _up(when, items):
+    """upload at a clock time, in big chunks (setup only)"""
+    INV_CLOCK[0] = when
+    r = upload(items, chunk_size=300)
+    assert r.status_code == 200 and r.get_json()["status"] == "Success", r.get_json()
+    return r.get_json()
+
+
+# ---- fix 4: record_history, new == old, one scenario at a time
+def _dump():
+    s = appmod.db.session
+    return (sorted((r.item_key, r.t, r.size) for r in s.query(_H)),
+            sorted((r.item_key, r.label, r.kind, r.size, r.t) for r in s.query(_K)),
+            sorted((r.t, r.craftables, r.items_in_stock, r.fluids_in_stock) for r in s.query(_T)))
+
+
+def _rh_compare(name, items, known, hist, now, totals=()):
+    """known: (key, label, kind, size, t); hist: (key, t, size); totals: t. Runs the new and the old record_history from the
+    same starting state (each rolled back) and compares what they leave in the three history tables and what they return."""
+    wipe_history()
+    snap = _up(at(10, 0, 5), items)["snapshot_id"]
+    with appmod.app.app_context():
+        s = appmod.db.session
+        for _m in (_H, _K, _T):
+            s.query(_m).delete()
+        for key, label, kind, size, t in known:
+            s.add(_K(base_id=_BASE, item_key=key, label=label, kind=kind, size=size, t=t))
+        for key, t, size in hist:
+            s.add(_H(base_id=_BASE, item_key=key, t=t, size=size))
+        for t in totals:
+            s.add(_T(base_id=_BASE, t=t, items_in_stock=1, fluids_in_stock=1, craftables=1))
+        s.commit()
+        before = _dump()
+        out = []
+        for fn in (inventory.record_history, _old_record_history):
+            wrote = fn(snap, now)
+            out.append((wrote, _dump()))
+            s.rollback()
+        after_rollback = _dump()
+    check(f"EG4 record_history new == old: {name}", out[0] == out[1] and after_rollback == before, (out[0][0], out[1][0]))
+    return out[0][0], out[0][1]
+
+
+def _key(name, tag=None, damage=0):
+    return inventory.make_item_key(name, damage, tag)
+
+
+_t_old = at(1, 0, 5)
+_tk = at(9, 0, 5)
+_big = 2**63 - 1
+_items4 = [
+    item("k:same", 10, label="Same"), item("k:relabel", 10, label="New Label"), item("k:up", 20), item("k:down", 3),
+    item("k:new", 7, craftable=True), item("k:newzero", 0), item("k:craftzero", 0, craftable=True), item("k:tozero", 0, label="To Zero"),
+    fl("eg4lava", 40000), fl("eg4new", 3), fl("eg4same", 5),
+    item("k:dup", 3, tag="T1"), item("k:dup", 4, tag="T1"),
+    item("k:dupnew", 5, tag="T2"), item("k:dupnew", 5, tag="T2", craftable=True),
+    item("k:dupchg", 1, tag="T3"), item("k:dupchg", 1, tag="T3"),
+    item("k:duphuge", _big, tag="T4"), item("k:duphuge", _big, tag="T4"),
+    item("k:dupzero", 0, tag="T5"), item("k:dupzero", 0, tag="T5"),
+    item("k:duplabel", 1, label="Zeta", tag="T6"), item("k:duplabel", 1, label="Alpha", tag="T6"),
+]
+_k4 = [("k:same:0", "Same", "item", 10, _tk), ("k:relabel:0", "Old Label", "item", 10, _tk), ("k:up:0", "k:up", "item", 10, _tk),
+       ("k:down:0", "k:down", "item", 20, _tk), ("k:tozero:0", "To Zero", "item", 5, _tk),
+       ("fluid:eg4lava", "Eg4Lava", "fluid", 500, _tk), ("fluid:eg4same", "Eg4Same", "fluid", 5, _tk),
+       ("k:gone:0", "Gone", "item", 9, _tk), ("k:gone0:0", "Gone Zero", "item", 0, _tk),
+       ("k:old0:0", "Old Zero", "item", 0, _t_old), ("fluid:eg4gonefluid", "Gone Fluid", "fluid", 70, _tk),
+       (_key("k:dup", "T1"), "dup", "item", 7, _tk), (_key("k:dupchg", "T3"), "dupchg", "item", 5, _tk),
+       (_key("k:duphuge", "T4"), "duphuge", "item", 5, _tk), (_key("k:dupzero", "T5"), "dupzero", "item", 4, _tk),
+       (_key("k:duplabel", "T6"), "Old", "item", 2, _tk)]
+_h4 = [("k:old0:0", _t_old, 4), ("k:old0:0", _t_old + td(hours=1), 0), ("k:up:0", _tk, 10)]
+_wrote, _d = _rh_compare("hand-made scenario (new, changed, vanished, zero, fluid, NBT duplicates, relabel, forgotten)",
+                         _items4, _k4, _h4, at(10, 3, 0))
+check("EG4 the scenario wrote history and totals (not a vacuous pass)", _wrote is True and len(_d[0]) >= 10 and len(_d[2]) == 1, (_wrote, len(_d[0])))
+_pts = {r[0]: r[2] for r in _d[0] if r[1] == at(10, 3, 0)}
+check("EG4 spot values: capped duplicate, vanished -> 0, new key, unchanged key writes nothing",
+      _pts.get(_key("k:duphuge", "T4")) == _big and _pts.get("k:gone:0") == 0 and _pts.get("k:new:0") == 7 and "k:same:0" not in _pts
+      and _pts.get(_key("k:dupchg", "T3")) == 2 and "k:gone0:0" not in _pts and "k:newzero:0" not in _pts, _pts)
+_rh_compare("same scenario at the exact hour boundary", _items4, _k4, _h4, at(10, 1, 0))
+_w, _ = _rh_compare("the hour already has a point: both return False and write nothing", _items4, _k4, _h4, at(10, 0, 50), totals=[at(10, 0, 5)])
+check("EG4 an hour that already has its point returns False", _w is False, _w)
+_rh_compare("no last-known rows yet (first ever hourly point)", _items4, [], [], at(10, 3, 0))
+_rh_compare("only zero-size items", [item("z:a", 0), item("z:b", 0, craftable=True)], [], [], at(10, 3, 0))
+for _seed in range(12):
+    _r = _random.Random(_seed)
+    _its, _kn = [], []
+    for n in range(160):
+        size = _r.choice([0, 0, 1, 5, 64, 1000, 10**9, _big - 5])
+        is_fluid = _r.random() < 0.2
+        tag = _r.choice([None, None, None, "TG%d" % _r.randint(0, 3)])
+        for _ in range(2 if _r.random() < 0.1 else 1):
+            _its.append(fl(f"r{_seed}f{n}", size) if is_fluid else item(f"r{_seed}:i{n}", size, craftable=_r.random() < 0.3,
+                                                                       label=_r.choice(["A", "B", "C"]) + str(n), tag=tag))
+        if _r.random() < 0.7:
+            key = f"fluid:r{_seed}f{n}" if is_fluid else _key(f"r{_seed}:i{n}", tag)
+            _kn.append((key, "L" + str(n), "fluid" if is_fluid else "item", _r.choice([0, size, size, 3, 70, 10**9]), _tk))
+    for n in range(20):
+        _kn.append((f"r{_seed}:gone{n}:0", "Gone", "item", _r.choice([0, 9]), _r.choice([_tk, _t_old])))
+    _rh_compare(f"random scenario {_seed}", _its, _kn, [], at(10, 3, 0))
+
+# a failure after the new SQL statements ran still rolls back the whole hourly write (the savepoint), and the commit goes live
+wipe_history()
+_up(at(11, 0, 5), [item("sv:a", 10), item("sv:b", 20)] + PADS)
+with appmod.app.app_context():
+    _before_sv = _dump()
+_real_prune = inventory.prune_history
+
+
+def _boom_prune(now):
+    raise RuntimeError("simulated failure after the diff statements")
+
+
+inventory.prune_history = _boom_prune
+_j = _up(at(11, 1, 5), [item("sv:a", 11), item("sv:c", 5)] + PADS)
+inventory.prune_history = _real_prune
+with appmod.app.app_context():
+    _after_sv = _dump()
+check("EG4 failure after the diff statements: savepoint rolled back, nothing partial, commit still live",
+      _j["history_written"] is False and _j.get("history_error") == "RuntimeError" and _after_sv == _before_sv
+      and client.get("/inventory?page_size=200").get_json()["updated_at"].startswith("2030-01-11T01:05"), (_j, _after_sv == _before_sv))
+_j = _up(at(11, 1, 20), [item("sv:a", 11), item("sv:c", 5)] + PADS)
+check("EG4 ...and the next commit in that hour writes the point", _j["history_written"] is True and pts("sv:a:0")[-1] == ("2030-01-11T01:20", 11), pts("sv:a:0"))
+_j = _up(at(11, 2, 5), [item("sv:a", 11), item("sv:c", 5)] + PADS[:15])
+check("EG4 a doubtful read (in-stock fell over 10%) is still not used as the hour's point", _j["history_written"] is False and "history_error" not in _j, _j)
+_j = _up(at(11, 2, 6), [item("sv:a", 12), item("sv:c", 5)] + PADS)
+check("EG4 ...the next commit gets the chance", _j["history_written"] is True and pts("sv:a:0")[-1] == ("2030-01-11T02:06", 12), pts("sv:a:0"))
+
+# ---- fixes 1 and 5 (and known_rows): a week of hourly points, then old == new on every read
+wipe_history()
+_rng = _random.Random(20261217)
+_t0 = at(1, 0, 5)
+_state = {f"eg:i{n}": _rng.choice([0, 5, 60, 63, 64, 65, 500, 4000, 100000]) for n in range(70)}
+_fstate = {f"egf{n}": _rng.choice([0, 1000, 16000, 20000, 500000]) for n in range(12)}
+_drop_keys = [f"eg:i{n}" for n in range(5)]
+_PAD = [item(f"eg:pad{n}", 5) for n in range(40)]
+
+
+def _rows_for(h, final=False):
+    rows = []
+    for k, v in _state.items():
+        n = int(k.split("i")[1])
+        if 50 <= n < 55 and h >= 100:
+            continue #vanishes at hour 100
+        if 60 <= n < 65 and h < 40:
+            continue #appears at hour 40
+        if 65 <= n < 68 and not final:
+            continue #appears only in the final snapshot (no history yet)
+        rows.append(item(k, v, label=f"Eg {n:02d}", craftable=(n % 7 == 0)))
+    rows += [fl(k, v) for k, v in _fstate.items()]
+    rows += [item("eg:dupA", 100 + h, tag="TAG1"), item("eg:dupA", 7, tag="TAG1"),
+             item("eg:dupB", 2**62, tag="TAG2"), item("eg:dupB", 2**62, tag="TAG2"), item("eg:dupB", 1, tag="TAG2"),
+             item("eg:z", 0, craftable=True), item("eg:tagged", 50 + (h // 10), tag="NBT9")]
+    return rows + _PAD
+
+
+for _h in range(0, 169):
+    for k in list(_state):
+        if _rng.random() < 0.25:
+            _state[k] = max(0, int(_state[k] * _rng.uniform(0.2, 1.9)) + _rng.randint(-30, 300))
+    for k in list(_fstate):
+        if _rng.random() < 0.25:
+            _fstate[k] = max(0, int(_fstate[k] * _rng.uniform(0.2, 1.9)) + _rng.randint(-3000, 30000))
+    if _h == 167:
+        for k in _drop_keys:
+            _state[k] = 5000
+    if _h == 168:
+        for k in _drop_keys:
+            _state[k] = 1000 #a real drop at the newest hourly point
+    _up(_t0 + td(hours=_h), _rows_for(_h))
+for k in list(_state)[:15]:
+    _state[k] = _state[k] + 123 #moved since the last hourly point
+_up(_t0 + td(hours=168, minutes=12), _rows_for(168, final=True))
+INV_CLOCK[0] = _t0 + td(hours=168, minutes=17)
+with appmod.app.app_context():
+    _n_hist, _n_known = appmod.db.session.query(_H).count(), appmod.db.session.query(_K).count()
+check("EG1 seeded a week of hourly history", _n_hist > 500 and _n_known > 100, (_n_hist, _n_known))
+
+with appmod.app.app_context():
+    _all_known = _old_known_rows()
+    _moments = [INV_CLOCK[0], _t0 + td(hours=168), _t0 + td(hours=167, minutes=30), _t0 + td(hours=144), _t0 + td(hours=24), _t0, _t0 - td(hours=1)]
+    _bad_s = []
+    for _m in _moments:
+        for _label, _known in (("all", _all_known), ("changed", _old_known_rows(changed_after=_t0 + td(hours=100))),
+                               ("subset", _all_known[::3]), ("empty", [])):
+            for _many in (None, 0, 5, 1000):
+                if inventory.sizes_as_of(_m, _known, many=_many) != _old_sizes_as_of(_m, _known, many=_many):
+                    _bad_s.append((_m, _label, _many))
+    check("EG5 sizes_as_of new == old (7 moments x 4 known sets x 4 thresholds, grouped pass included)", not _bad_s, _bad_s[:3])
+    _stm = len(_STMTS)
+    _g = inventory.sizes_as_of(_t0 + td(hours=24), _all_known[:30], many=0)
+    _grp = [s for s in _STMTS[_stm:] if "inventory_history" in s]
+    check("EG5 the grouped pass filters to the wanted keys in SQL", _g and _grp and all("item_key IN" in s for s in _grp), _grp[:1])
+    _wanted = [r.item_key for r in _all_known] + [f"nokey:{n}" for n in range(600)]
+    check("EG1 known_rows(keys) over 500 keys == the old whole-table-and-filter read", len(_wanted) > 500
+          and sorted(tuple(r) for r in inventory.known_rows(keys=_wanted)) == sorted(tuple(r) for r in _old_known_rows(keys=_wanted)))
+    _stm = len(_STMTS)
+    inventory.known_rows(keys=_wanted)
+    check("EG1 ...and now asks for the keys in SQL (no unfiltered read of the table)", all("item_key IN" in s for s in _STMTS[_stm:]), _STMTS[_stm:][:1])
+    check("EG1 known_rows with no keys and changed_after unchanged", sorted(tuple(r) for r in inventory.known_rows(changed_after=_t0 + td(hours=150)))
+          == sorted(tuple(r) for r in _old_known_rows(changed_after=_t0 + td(hours=150))))
+    _cur_id = models.InventorySnapshot.query.filter_by(is_current=True).first().id
+    _cur_keys = sorted({r.item_key for r in _I.query.filter(_I.snapshot_id == _cur_id)})
+    _comparable = _none = 0
+    for _hrs in (1, 24, 168):
+        _clear_caches()
+        _full_new = inventory.snapshot_changes(_cur_id, _hrs)
+        _full_old = _old_snapshot_changes(_cur_id, _hrs)
+        _comparable += len([v for v in _full_old.values() if v])
+        _none += len([v for v in _full_old.values() if v is None])
+        check(f"EG1 snapshot_changes({_hrs} h) full pass new == old, over {len(_cur_keys)} keys", _full_new == _full_old and set(_full_new) == set(_cur_keys), _hrs)
+        _clear_caches()
+        _some = _cur_keys[::4] + ["fluid:egf1"]
+        _sub = inventory.changes_for_keys(_cur_id, _hrs, _some)
+        check(f"EG1 changes_for_keys({_hrs} h) == the old full pass for those keys", _sub == {k: _full_old[k] for k in dict.fromkeys(_some)}, _hrs)
+        _clear_caches()
+        inventory.snapshot_changes(_cur_id, _hrs)
+        check(f"EG1 changes_for_keys({_hrs} h) with the full pass cached gives the same", inventory.changes_for_keys(_cur_id, _hrs, _some) == _sub)
+    check("EG1 the data covers changes with a baseline and without one", _comparable > 60 and _none > 30, (_comparable, _none))
+    _dup_live = sum(r.size for r in _I.query.filter(_I.snapshot_id == _cur_id, _I.item_key == _key("eg:dupB", "TAG2")))
+    check("EG1 the seed holds a duplicate key whose rows sum over the BIGINT cap", _dup_live == 2**63 + 1, _dup_live)
+
+_cases = [(h, ps, inc, sort, page) for h in (None, 1, 24, 168) for ps in (30, 500) for inc in (None, "true", "false")
+          for sort in ("label", "size") for page in (1, 2)]
+_bad_c = []
+for _hrs, _ps, _inc, _sort, _page in _cases:
+    qs = f"/inventory?page_size={_ps}&page={_page}&sort={_sort}" + (f"&change_hours={_hrs}" if _hrs else "") + (f"&include_empty={_inc}" if _inc else "")
+    new, old = _both(lambda: client.get(qs).get_json())
+    if new != old:
+        _bad_c.append(qs)
+check(f"EG1 GET /inventory new == old on {len(_cases)} combos (windows none/1/24/168, page sizes 30/500, include_empty, sort, pages 1-2)", not _bad_c, _bad_c[:3])
+new, old = _both(lambda: client.get("/inventory?page_size=30&change_hours=24").get_json())
+check("EG1 the page reply carries changes for exactly its keys", set(new["changes"]) == {i["item_key"] for i in new["items"]} and len(new["items"]) == 30
+      and any(v for v in new["changes"].values()), new["changes"])
+_bad_c = []
+for _hrs in (1, 24, 168):
+    for _order in ("asc", "desc"):
+        for _ps in (30, 500):
+            for _page in (1, 2):
+                qs = f"/inventory?change_hours={_hrs}&sort=change&order={_order}&page_size={_ps}&page={_page}&include_empty=true"
+                new, old = _both(lambda: client.get(qs).get_json())
+                if new != old:
+                    _bad_c.append(qs)
+check("EG1 sort=change (the full pass) new == old on 24 combos", not _bad_c, _bad_c[:3])
+_bad_c = []
+for _hrs in (None, 1, 24, 168):
+    qs = "/craftables" + (f"?change_hours={_hrs}" if _hrs else "")
+    new, old = _both(lambda: client.get(qs).get_json())
+    if new != old:
+        _bad_c.append(qs)
+check("EG1 GET /craftables new == old", not _bad_c, _bad_c)
+
+# POST /inventory/query: Watched (30 keys + sparkline), favourites at 0 / missing / duplicate-NBT / fluids / no history, 500 keys, exclude
+_watch = list(dict.fromkeys((_cur_keys[:12] + ["fluid:egf1", "fluid:egf2", _key("eg:dupA", "TAG1"), _key("eg:dupB", "TAG2"),
+                             "eg:z:0", "eg:i65:0", "eg:i66:0", "eg:i52:0", "no:such:0", "eg:i1:0"] + _cur_keys[40:48])[:30]))
+_bodies = []
+for _hrs in (None, 1, 24, 168):
+    for _ps in (30, 500):
+        for _inc in (None, False, True):
+            for _spark in (False, True):
+                b = {"keys": _watch, "page_size": _ps, "sparkline": _spark}
+                if _hrs:
+                    b["change_hours"] = _hrs
+                if _inc is not None:
+                    b["include_empty"] = _inc
+                _bodies.append(b)
+_many_keys = (_cur_keys + [f"no:{n}:0" for n in range(500)])[:500]
+_bodies.append({"keys": _many_keys, "sparkline": True, "change_hours": 24, "page_size": 500})
+_bodies.append({"keys": _many_keys, "sparkline": True, "change_hours": 168, "page_size": 30, "page": 3})
+_bodies.append({"keys": _cur_keys[:150], "exclude": _cur_keys[:20], "change_hours": 1, "page_size": 30, "sort": "size"})
+_bodies.append({"keys": _cur_keys[:150], "change_hours": 24, "sort": "change", "page_size": 30})
+_bad_c = []
+for _b in _bodies:
+    new, old = _both(lambda: client.post("/inventory/query", json=_b).get_json())
+    if new != old:
+        _bad_c.append(str({k: v for k, v in _b.items() if k not in ("keys", "exclude")}))
+check(f"EG1 POST /inventory/query new == old on {len(_bodies)} bodies (30 and 500 keys, sparkline, windows, include_empty, page sizes)", not _bad_c, _bad_c[:3])
+new, _ = _both(lambda: client.post("/inventory/query", json={"keys": _watch, "sparkline": True, "change_hours": 24, "page_size": 30}).get_json())
+check("EG1 the Watched reply holds points for every key and changes for the listed ones", set(new["points"]) == set(_watch)
+      and set(new["changes"]) <= set(_watch) and any(len(p) > 1 for p in new["points"].values()), list(new)[:12])
+
+# what the reads touch: no full pass for a page, and nothing unfiltered from the history tables
+_clear_caches()
+_saved_sc = inventory.snapshot_changes
+inventory.snapshot_changes = lambda *a: (_ for _ in ()).throw(AssertionError("full pass used for a page"))
+_stm = len(_STMTS)
+_rw = client.post("/inventory/query", json={"keys": _watch, "sparkline": True, "change_hours": 24, "page_size": 30})
+inventory.snapshot_changes = _saved_sc
+_hist_sql = [s for s in _STMTS[_stm:] if "FROM inventory_history" in s or "FROM inventory_last_known" in s]
+check("EG1 a Watched poll does not run the full pass, and every inventory_history / last-known read is filtered by key",
+      _rw.status_code == 200 and _hist_sql and all("item_key IN" in s for s in _hist_sql), (_rw.status_code, [s[:90] for s in _hist_sql if "item_key IN" not in s][:2]))
+_stm = len(_STMTS)
+_clear_caches()
+client.get("/inventory?page_size=30&change_hours=24")
+_hist_sql = [s for s in _STMTS[_stm:] if "FROM inventory_history" in s or "FROM inventory_last_known" in s]
+check("EG1 GET /inventory?change_hours=24: history / last-known reads are filtered by key", _hist_sql and all("item_key IN" in s for s in _hist_sql))
+
+_stm = len(_STMTS)
+_again = client.get("/inventory?page_size=30&change_hours=24").get_json()
+_hist_sql = [s for s in _STMTS[_stm:] if "FROM inventory_history" in s or "FROM inventory_last_known" in s or "inventory_items.item_key, inventory_items.kind" in s]
+check("EG1 the same page asked again (a poll) is answered without reading history, last-known or the key amounts again",
+      not _hist_sql and _again["changes"] == client.get("/inventory?page_size=30&change_hours=24").get_json()["changes"], _hist_sql[:1])
+_other = client.get("/inventory?page_size=30&change_hours=24&page=2").get_json()
+check("EG1 a different page is not served from another page's cache", set(_other["changes"]) == {i["item_key"] for i in _other["items"]}
+      and not set(_other["changes"]) & set(_again["changes"]))
+
+# the page cache is shared by gunicorn threads: evicting while others insert must not raise "dictionary changed size during iteration".
+# A stress test, not a proof: on a buggy build it fails most runs; on a fixed one it never fails.
+import threading as _threading  # noqa: E402
+_clear_caches()
+_stop, _thr_errors = _threading.Event(), []
+
+
+def _inserter():
+    n = 0
+    while not _stop.is_set():
+        n += 1
+        inventory._changes_cache[("keys", 1, ("thr", n))] = ((0, None), {})
+        if n % 50 == 0: #keeps the dict around 300 keys, so the evicting scan is long enough to be interrupted
+            for old in [k for k in list(inventory._changes_cache) if isinstance(k, tuple)][:50]:
+                inventory._changes_cache.pop(old, None)
+
+
+_saved_switch = sys.getswitchinterval()
+sys.setswitchinterval(1e-6)
+_thr = [_threading.Thread(target=_inserter) for _ in range(3)]
+for _t in _thr:
+    _t.start()
+try:
+    with appmod.app.app_context():
+        for _n in range(300):
+            try:
+                inventory.changes_for_keys(_cur_id, 24, [_cur_keys[_n % len(_cur_keys)], _cur_keys[(_n * 7 + 1) % len(_cur_keys)]])
+            except RuntimeError as exc:
+                _thr_errors.append(str(exc))
+                break
+finally:
+    _stop.set()
+    for _t in _thr:
+        _t.join()
+    sys.setswitchinterval(_saved_switch)
+check("EG1 page-cache eviction while other threads insert: no RuntimeError (dict changed size during iteration)", not _thr_errors, _thr_errors[:1])
+_clear_caches()
+
+# drops: known_rows(changed_after) + sizes_as_of in both of its passes
+new, old = _both(lambda: client.get("/inventory/drops").get_json())
+check("EG5 /inventory/drops new == old, with real drops in it", new == old and len(new["data"]) >= 3, (len(new["data"]), len(old["data"])))
+with appmod.app.app_context():
+    _chg = _old_known_rows(changed_after=_T.query.order_by(_T.t.desc()).offset(1).first().t)
+    for _many in (None, 0):
+        check(f"EG5 sizes_as_of on the drops' changed set (many={_many}) new == old",
+              inventory.sizes_as_of(_t0 + td(hours=167), _chg, many=_many) == _old_sizes_as_of(_t0 + td(hours=167), _chg, many=_many) and len(_chg) > 5)
+_stm = len(_STMTS)
+_clear_caches()
+client.get("/inventory/drops")
+_h = [s for s in _STMTS[_stm:] if "FROM inventory_history" in s]
+check("EG5 a cold drops pass reads inventory_history only for keys it asked for", _h and all("item_key IN" in s for s in _h), [s[:80] for s in _h][:2])
+inventory.utc_now_naive = _real_inv_clock2
+wipe_history()
+
+# ---- fixes 2 and 3: crafts
+crafts_mod.utc_now_naive = lambda: CLOCK[0]
+with appmod.app.app_context():
+    for _m in (models.PendingItems, models.ActiveItems, models.Crafts, models.CompletedCraft, models.FeedStatus):
+        appmod.db.session.query(_m).delete()
+    appmod.db.session.commit()
+CLOCK[0] = at(20, 0, 0)
+_Cr = models.Crafts
+
+
+def _old_stuck_counts(cpus, now):
+    """What the old comparison (ORM lazy loads of the previous post's sub-items) gives for each CPU of this post."""
+    chain_start = now - crafts_mod.CHAIN_GAP
+    same_post, out = [], []
+    for c in cpus:
+        label = c["finalOutput"]["label"]
+        prev = None
+        mine = [x for x in same_post if x[0] == label]
+        if mine:
+            prev = mine[-1][1:] #an earlier CPU of this very post, with the same label, is the newest row
+        else:
+            last = _Cr.query.filter(_Cr.final_label == label).filter(_Cr.created_time >= chain_start).order_by(_Cr.id.desc()).first()
+            if last:
+                prev = (tuple(sorted([p.pending_label, p.pending_size] for p in last.pending)),
+                        tuple(sorted([a.active_label, a.active_size] for a in last.active)), last.stuck_count)
+        pt = tuple(sorted([p["label"], p["size"]] for p in c["pendingItems"]))
+        act = tuple(sorted([a["label"], a["size"]] for a in c["activeItems"]))
+        stuck = prev[2] + 1 if prev and prev[0] == pt and prev[1] == act else 0
+        same_post.append((label, pt, act, stuck))
+        out.append(stuck)
+    return out
+
+
+_stuck_bad, _stuck_seen = [], set()
+
+
+def post_checked(cpus):
+    with appmod.app.app_context():
+        expected = _old_stuck_counts(cpus, CLOCK[0])
+    r = post("/update-crafts", cpus)
+    assert r.status_code == 200, r.get_json()
+    with appmod.app.app_context():
+        got = [c.stuck_count for c in _Cr.query.filter(_Cr.created_time == CLOCK[0]).order_by(_Cr.id)]
+    _stuck_seen.update(got)
+    if got != expected:
+        _stuck_bad.append((CLOCK[0], expected, got))
+
+
+for _m in range(0, 200):
+    cpus = [cpu("L1 constant", 10, active=[("x", 1)], pending=[("a", 5), ("b", 6)]),
+            cpu("L2 changing", 10, active=[("x", 1 + (_m // 3))], pending=[("a", 2 + _m // 7), ("a", 3), ("c", 1)]),
+            cpu("L5 none", 10),
+            cpu("L6 late change", 10, pending=[("p", 1 if _m < 198 else 2)], active=[("q", 4 if _m < 198 else 5)])]
+    if not 50 <= _m < 53:
+        cpus.append(cpu("L3 gap", 10, pending=[("g", 1)] if _m < 120 else [("g", 2)]))
+    cpus.append(cpu("L4 twins", 10, pending=[("t", 1)]))
+    cpus.append(cpu("L4 twins", 10, pending=[("t", 1 if _m % 4 else 2)], active=[("u", _m // 5)]))
+    if _m % 9 == 0:
+        cpus.append(cpu("L7 reordered", 10, pending=[("m", 1), ("n", 2)] if _m % 2 else [("n", 2), ("m", 1)]))
+    if _m % 11 == 5:
+        cpus.reverse() #CPU order within a post varies
+    post_checked(cpus)
+    tick(60 if _m % 17 else 55)
+check("EG2 update-crafts stuck_count == the old lazy-load comparison on 200 posts (twins in one post, gap, reordered lists, empty lists)",
+      not _stuck_bad and max(_stuck_seen) > 40, (_stuck_bad[:2], max(_stuck_seen)))
+
+_stm = len(_STMTS)
+post("/update-crafts", [cpu("L1 constant", 10, active=[("x", 1)], pending=[("a", 5), ("b", 6)])])
+_sel = [s for s in _STMTS[_stm:] if s.lstrip().upper().startswith("SELECT") and ("pending_items" in s or "active_items" in s)]
+check("EG2 the comparison reads only label and size of the previous sub-items",
+      len(_sel) == 2 and all("pending_items.id" not in s and "active_items.id" not in s and "item_key" not in s and "created_time" not in s for s in _sel), [x[:200] for x in _sel])
+
+# unchanged_minutes: old == new on a sample of every label, five block settings
+_saved_blocks = (crafts_mod.UNCHANGED_FIRST_BLOCK, crafts_mod.UNCHANGED_MAX_BLOCK)
+with appmod.app.app_context():
+    _all_ids = [c.id for c in _Cr.query.order_by(_Cr.id)]
+    _last_per = {}
+    for c in _Cr.query.order_by(_Cr.id):
+        _last_per[c.final_label] = c.id
+    _sample = sorted(set(_all_ids[::6]) | set(_all_ids[-40:]) | set(_last_per.values()))
+    _olds = {i: _old_unchanged_minutes(_Cr.query.get(i)) for i in _sample}
+    _vals = [v for d in _olds.values() for v in d.values()]
+    check(f"EG3 the {len(_sample)} sampled crafts cover walks of every length (0 up to the 3 h lookback)", len(set(_vals)) > 30 and max(_vals) >= 150 and min(_vals) == 0, (len(set(_vals)), max(_vals)))
+    for _fb, _mb in ((20, 200), (10, 80), (1, 1), (2, 3), (7, 7), (1, 200)):
+        crafts_mod.UNCHANGED_FIRST_BLOCK, crafts_mod.UNCHANGED_MAX_BLOCK = _fb, _mb
+        _bad_u = [i for i in _sample if crafts_mod.unchanged_minutes(_Cr.query.get(i)) != _olds[i]]
+        check(f"EG3 unchanged_minutes new == old on {len(_sample)} crafts, blocks {_fb}..{_mb}", not _bad_u, _bad_u[:5])
+    crafts_mod.UNCHANGED_FIRST_BLOCK, crafts_mod.UNCHANGED_MAX_BLOCK = _saved_blocks
+    #early stop: a craft whose sub-items changed in the previous posts needs one block; a constant one walks the whole lookback
+    _late = _Cr.query.filter_by(final_label="L6 late change").order_by(_Cr.id.desc()).first()
+    _const = _Cr.query.filter_by(final_label="L1 constant").order_by(_Cr.id.desc()).first()
+    _none_c = _Cr.query.filter_by(final_label="L5 none").order_by(_Cr.id.desc()).first()
+    for _c in (_late, _const, _none_c):
+        _c.pending, _c.active #load the craft's own sub-items first (the endpoint needs them anyway)
+    _counts = []
+    for _c in (_late, _const, _none_c):
+        _stm = len(_STMTS)
+        crafts_mod.unchanged_minutes(_c)
+        _counts.append(len(_STMTS) - _stm)
+    check("EG3 early stop: a craft that changed 2 posts ago needs 3 statements (posts, pending, active); a constant one pages on; no sub-items = none",
+          _counts[0] == 3 and _counts[1] > 9 and _counts[2] == 0, _counts)
+    _detail = client.get(f"/api/crafts/{_const.id}").get_json()
+    check("EG3 the craft detail reply still names the blocker", _detail["stuck"] is True and any(i["unchanged"] for i in _detail["active"]), _detail)
+crafts_mod.utc_now_naive = _real_crafts_clock2
+with appmod.app.app_context():
+    _event.remove(appmod.db.engine, "before_cursor_execute", _record_sql)
+    for _m in (models.PendingItems, models.ActiveItems, models.Crafts, models.CompletedCraft, models.FeedStatus):
+        appmod.db.session.query(_m).delete()
+    appmod.db.session.commit()
 reset_db()
 
 print("\nFAILURES:", failures if failures else "none")

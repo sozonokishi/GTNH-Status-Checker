@@ -13,6 +13,8 @@ from summary import summary_bp
 app = Flask(__name__)
 CORS(app)
 app.config["SQLALCHEMY_DATABASE_URI"] = os.getenv("DATABASE_URL")
+#Test each pooled connection before use: one that sat idle and was dropped by the pooler/network is replaced instead of failing a request.
+app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"pool_pre_ping": True}
 #Reject request bodies over 2 MB (a 500-item chunk is only ~50-100 KB)
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 #Shared secret that the in-game script must send in the X-API-Key header to be allowed to write.

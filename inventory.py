@@ -1,5 +1,5 @@
 from flask import Blueprint, request, jsonify, current_app
-from sqlalchemy import func, delete, insert, select, case
+from sqlalchemy import func, delete, insert, update, select, case, exists, literal, BigInteger, DateTime, Integer
 from sqlalchemy.orm import aliased
 import hashlib
 import re
@@ -191,40 +191,79 @@ def record_history(snapshot_id, now):
     if last_totals is not None and hour_of(last_totals.t) >= hour_of(now):
         return False
 
-    current, meta, craftable_keys = {}, {}, set()
-    rows = db.session.query(InventoryItem.item_key, InventoryItem.label, InventoryItem.kind, InventoryItem.size,
-                            InventoryItem.craftable).filter(InventoryItem.snapshot_id == snapshot_id)
-    for key, label, kind, size, craftable in rows:
-        current[key] = min(current.get(key, 0) + size, 2**63 - 1) #the same key twice in one snapshot is summed (capped to BIGINT)
-        meta[key] = (label, kind)
-        if craftable:
-            craftable_keys.add(key)
+    #The diff runs in the database (2026-12-17: loading both tables into Python cost ~1.6 MB of egress per hour). Keys that
+    #appear once in the snapshot (nearly all) are diffed with INSERT ... SELECT / UPDATE; the few keys that appear on more
+    #than one row (NBT duplicates) are summed here, because a SQL SUM of several huge amounts overflows SQLite's int64.
+    I, K, H = InventoryItem, InventoryLastKnown, InventoryHistory
+    in_snapshot = I.snapshot_id == snapshot_id
+    single = select(I.item_key).where(in_snapshot).group_by(I.item_key).having(func.count() == 1)
+    stamp, base = literal(now, DateTime()), literal(DEFAULT_BASE_ID, Integer())
 
-    last = {row.item_key: row for row in InventoryLastKnown.query.filter_by(base_id=DEFAULT_BASE_ID)}
-    new_points = []
-    for key, size in current.items():
-        row = last.get(key)
-        label, kind = meta[key]
+    dup_keys = [row[0] for row in db.session.query(I.item_key).filter(in_snapshot).group_by(I.item_key).having(func.count() > 1)]
+    dup_current, dup_meta = {}, {}
+    for part in in_parts(dup_keys):
+        for key, label, kind, size in db.session.query(I.item_key, I.label, I.kind, I.size).filter(
+                in_snapshot, I.item_key.in_(part)).order_by(I.id):
+            dup_current[key] = min(dup_current.get(key, 0) + size, 2**63 - 1) #summed (capped to BIGINT)
+            dup_meta[key] = (label, kind)
+    dup_last = {}
+    for part in in_parts(dup_keys):
+        dup_last.update({row.item_key: row for row in InventoryLastKnown.query.filter(
+            InventoryLastKnown.base_id == DEFAULT_BASE_ID, InventoryLastKnown.item_key.in_(part))})
+    dup_points = []
+    for key, size in dup_current.items():
+        row, (label, kind) = dup_last.get(key), dup_meta[key]
         if row is None:
             if size != 0:
-                new_points.append({"base_id": DEFAULT_BASE_ID, "item_key": key, "t": now, "size": size})
+                dup_points.append({"base_id": DEFAULT_BASE_ID, "item_key": key, "t": now, "size": size})
                 db.session.add(InventoryLastKnown(base_id=DEFAULT_BASE_ID, item_key=key, label=label, kind=kind, size=size, t=now))
             continue
         if size != row.size:
-            new_points.append({"base_id": DEFAULT_BASE_ID, "item_key": key, "t": now, "size": size})
+            dup_points.append({"base_id": DEFAULT_BASE_ID, "item_key": key, "t": now, "size": size})
             row.size, row.t = size, now
         row.label, row.kind = label, kind #labels can change between game versions; keep the newest
-    for key, row in last.items():
-        if key not in current and row.size != 0:
-            new_points.append({"base_id": DEFAULT_BASE_ID, "item_key": key, "t": now, "size": 0})
-            row.size, row.t = 0, now
-    if new_points:
-        db.session.execute(insert(InventoryHistory), new_points)
+    if dup_points:
+        db.session.execute(insert(InventoryHistory), dup_points)
+    db.session.flush() #the statements below read inventory_last_known, and leave the keys above alone
+
+    not_known = ~exists().where(K.base_id == DEFAULT_BASE_ID, K.item_key == I.item_key)
+    #1. a key never seen counts as 0, so it is a point (and a last-known row) only when it has an amount
+    new_keys = [in_snapshot, I.size != 0, I.item_key.in_(single), not_known]
+    db.session.execute(insert(H).from_select(["base_id", "item_key", "t", "size"],
+                                             select(base, I.item_key, stamp, I.size).where(*new_keys)))
+    #2. a known key whose amount moved
+    db.session.execute(insert(H).from_select(
+        ["base_id", "item_key", "t", "size"],
+        select(base, I.item_key, stamp, I.size).join(K, (K.base_id == DEFAULT_BASE_ID) & (K.item_key == I.item_key))
+        .where(in_snapshot, I.item_key.in_(single), I.size != K.size)))
+    #3. a key that vanished (in last-known with an amount, no row at all in this snapshot) is a 0.
+    #NOT EXISTS (Postgres: Hash Anti Join), not NOT IN: with a small work_mem a NOT IN SubPlan stops being hashed and
+    #rescans the snapshot per row. Measured 2026-12-19, 7,300 keys (300 vanished):
+    #Postgres 17 (local Docker): work_mem 4MB NOT IN 3.6 ms / NOT EXISTS 3.8 ms; work_mem 64kB NOT IN 3,542 ms / NOT EXISTS 6.7 ms.
+    #SQLite (tests only): NOT IN 0.03 s / NOT EXISTS 5.7 s (a correlated lookup per row, no index on item_key), fine at test sizes.
+    #Production is Postgres, so NOT EXISTS wins; do not 'fix' it back for SQLite.
+    gone = [K.base_id == DEFAULT_BASE_ID, K.size != 0, ~exists().where(in_snapshot, I.item_key == K.item_key)]
+    db.session.execute(insert(H).from_select(["base_id", "item_key", "t", "size"],
+                                             select(base, K.item_key, stamp, literal(0, BigInteger())).where(*gone)))
+    #the history points are written; now bring inventory_last_known up to date (UPDATE ... FROM = a join, not a subquery per row)
+    db.session.execute(insert(K).from_select(["base_id", "item_key", "label", "kind", "size", "t"],
+                                             select(base, I.item_key, I.label, I.kind, I.size, stamp).where(*new_keys)))
+    joined = [K.base_id == DEFAULT_BASE_ID, K.item_key == I.item_key, in_snapshot, I.item_key.in_(single)]
+    db.session.execute(update(K).where(*joined, K.size != I.size).values(size=I.size, t=now)
+                       .execution_options(synchronize_session=False))
+    db.session.execute(update(K).where(*joined, (K.label != I.label) | (K.kind != I.kind)).values(label=I.label, kind=I.kind)
+                       .execution_options(synchronize_session=False)) #keep the newest label
+    db.session.execute(update(K).where(*gone).values(size=0, t=now).execution_options(synchronize_session=False))
+
+    in_stock = dict(db.session.query(I.kind, func.count()).filter(in_snapshot, I.size > 0, I.item_key.in_(single)).group_by(I.kind).all())
+    for key, size in dup_current.items():
+        if size > 0:
+            in_stock[dup_meta[key][1]] = in_stock.get(dup_meta[key][1], 0) + 1
+    craftables = db.session.query(func.count(func.distinct(I.item_key))).filter(in_snapshot, I.craftable.is_(True)).scalar()
 
     db.session.add(InventoryTotalsHistory(
-        base_id=DEFAULT_BASE_ID, t=now, craftables=len(craftable_keys),
-        items_in_stock=sum(1 for k, v in current.items() if v > 0 and meta[k][1] == "item"),
-        fluids_in_stock=sum(1 for k, v in current.items() if v > 0 and meta[k][1] == "fluid")))
+        base_id=DEFAULT_BASE_ID, t=now, craftables=craftables,
+        items_in_stock=in_stock.get("item", 0), fluids_in_stock=in_stock.get("fluid", 0)))
     db.session.flush()
     prune_history(now)
     return True
@@ -351,9 +390,6 @@ def known_rows(keys=None, changed_after=None):
         query = query.filter(k.t > changed_after)
     if keys is None:
         return query.all()
-    if len(keys) > MANY_KEYS: #one pass and a filter here beats many IN (...) round trips
-        wanted = set(keys)
-        return [row for row in query if row.item_key in wanted]
     return [row for part in in_parts(keys) for row in query.filter(k.item_key.in_(part))]
 
 
@@ -372,12 +408,12 @@ def sizes_as_of(moment, known, many=None):
     if len(changed) > (MANY_KEYS if many is None else many):
         #many keys (a 24 h or 7 d window touches most of them): one grouped pass over the history is far cheaper than
         #thousands of per-key lookups (measured 2026-12-08: 7,300 keys, 8 days of points: ~0.9 s down to ~0.1 s)
-        wanted = set(changed)
-        newest = db.session.query(h.item_key.label("key"), func.max(h.t).label("t")).filter(
-            h.base_id == DEFAULT_BASE_ID, h.t <= moment).group_by(h.item_key).subquery()
-        for key, size in db.session.query(h.item_key, h.size).join(newest, (h.item_key == newest.c.key) & (h.t == newest.c.t))\
-                .filter(h.base_id == DEFAULT_BASE_ID):
-            if key in wanted:
+        #only the wanted keys are asked for (in parts, filtered in SQL), so the reply holds nothing else
+        for part in in_parts(changed):
+            newest = db.session.query(h.item_key.label("key"), func.max(h.t).label("t")).filter(
+                h.base_id == DEFAULT_BASE_ID, h.item_key.in_(part), h.t <= moment).group_by(h.item_key).subquery()
+            for key, size in db.session.query(h.item_key, h.size).join(newest, (h.item_key == newest.c.key) & (h.t == newest.c.t))\
+                    .filter(h.base_id == DEFAULT_BASE_ID):
                 sizes[key] = size
         return sizes
     for part in in_parts(changed):
@@ -595,8 +631,8 @@ def list_inventory(params, only_craftable, include_empty_arg_allowed, keys=None,
         for r in rows
     ]
     if change_hours is not None:
-        if changes is None:
-            changes = snapshot_changes(current.id, change_hours)
+        if changes is None: #only this page's keys are looked up; the full pass is for sort=change
+            changes = changes_for_keys(current.id, change_hours, [r.item_key for r in rows])
         reply["change_hours"] = change_hours
         reply["history_since"] = history_since() #changes can't reach back before the first hourly point
         reply["changes"] = {r.item_key: changes[r.item_key] for r in rows}
@@ -605,15 +641,52 @@ def list_inventory(params, only_craftable, include_empty_arg_allowed, keys=None,
 
 #hours -> ((snapshot id, hourly point used), {item_key: change}); each value replaced in one assignment
 _changes_cache = {}
+PAGE_CHANGES_SETS = 8 #key sets kept in _changes_cache (under tuple keys; the full passes use the hour counts)
+
+
+def changes_point(hours):
+    """The hourly totals point `hours` back, whose amounts the live ones are compared with (None: history not that old)."""
+    return db.session.query(func.max(InventoryTotalsHistory.t)).filter(
+        InventoryTotalsHistory.base_id == DEFAULT_BASE_ID, InventoryTotalsHistory.t <= utc_now_naive() - timedelta(hours=hours)).scalar()
+
+
+def changes_for_keys(snapshot_id, hours, keys):
+    """snapshot_changes for just these keys, without the pass over every key (2026-12-17: a 30-key Watched poll read ~1.7 MB
+    from the database for it). Same values: the live amount is the sum over the key's rows in the snapshot (whether or not
+    they are on the page), the earlier one comes from the key's last-known row and history. Uses the full pass's cache when it
+    is current. Every key must be in the snapshot."""
+    keys = list(dict.fromkeys(keys))
+    point = changes_point(hours)
+    entry = _changes_cache.get(hours)
+    if entry is not None and entry[0] == (snapshot_id, point):
+        return {key: entry[1][key] for key in keys}
+    page_key = ("keys", hours, tuple(keys)) #a page asked for again (a poll) is answered without the database, until the snapshot or point moves
+    cached = _changes_cache.get(page_key)
+    if cached is not None and cached[0] == (snapshot_id, point):
+        return cached[1]
+    kinds, now_amounts = {}, {}
+    for part in in_parts(keys):
+        for key, kind, size in db.session.query(InventoryItem.item_key, InventoryItem.kind, InventoryItem.size).filter(
+                InventoryItem.snapshot_id == snapshot_id, InventoryItem.item_key.in_(part)):
+            kinds[key] = kind
+            now_amounts[key] = min(now_amounts.get(key, 0) + size, MAX_INT64)
+    before = sizes_as_of(point, known_rows(keys=keys)) if point is not None else {}
+    value = {key: change_of(before.get(key), now_amounts[key], kinds[key]) for key in keys}
+    #list(...) copies the keys in one step: other gunicorn threads insert into this dict, and iterating it directly could raise
+    #"dictionary changed size during iteration" (a 500)
+    page_entries = [k for k in list(_changes_cache) if isinstance(k, tuple)]
+    for old_key in page_entries[:max(0, len(page_entries) - PAGE_CHANGES_SETS + 1)]:
+        _changes_cache.pop(old_key, None) #oldest inserted
+    _changes_cache[page_key] = ((snapshot_id, point), value)
+    return value
 
 
 def snapshot_changes(snapshot_id, hours):
     """{item_key: {before, pct} or None} for every key in the snapshot: its live amount (summed over its rows) against its
     amount at the newest hourly point at least `hours` old (so effectively hours to hours+1 ago).
     Cached until a new snapshot is committed (~5 min) or the window moves past another hourly point, so a public reader
-    can't make every request redo the full pass (review 2026-12-08)."""
-    point = db.session.query(func.max(InventoryTotalsHistory.t)).filter(
-        InventoryTotalsHistory.base_id == DEFAULT_BASE_ID, InventoryTotalsHistory.t <= utc_now_naive() - timedelta(hours=hours)).scalar()
+    can't make every request redo the full pass (review 2026-12-08). Only sort=change needs every key; pages use changes_for_keys."""
+    point = changes_point(hours)
     cache_key = (snapshot_id, point)
     entry = _changes_cache.get(hours)
     if entry is not None and entry[0] == cache_key:
