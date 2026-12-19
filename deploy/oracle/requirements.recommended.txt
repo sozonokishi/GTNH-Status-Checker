@@ -1,0 +1,22 @@
+# RECOMMENDED pins, not applied (requirements.txt is unchanged). Checked against PyPI on 2026-12-17.
+#
+# Why not the versions the tests passed with on the dev PC (Flask 2.2.5, Werkzeug 2.2.3, gunicorn 21.2.0, Flask-Cors 5.0.0):
+# PyPI lists known vulnerabilities for those exact versions (gunicorn 21.2.0: CVE-2024-1135, CVE-2024-6827, fixed in 22.0.0;
+# Werkzeug 2.2.3: several, the latest fixed in 3.1.6 and later; Flask-Cors 5.0.0: CVE-2024-6839/6844/6866, fixed in 6.0.0;
+# Flask 2.2.5: CVE-2026-27205, fixed in 3.1.3). The versions below show no vulnerabilities on PyPI today (SQLAlchemy 2.0.59:
+# its vulnerability list was not read; 2.0.55 has none).
+#
+# NOTE: these are the top-level packages only. Their own dependencies (blinker, click, itsdangerous, Jinja2, MarkupSafe, typing-extensions, ...)
+# are NOT pinned and are whatever pip picks that day. For an exact list of what is installed, see /var/lib/gtnh-deploy/freeze.setup on the VM
+# (saved by setup.sh) and the per-commit freeze.<commit> files that gtnh-deploy keeps.
+#
+# These versions have NEVER run the backend tests: the dev PC has Python 3.8 and these need Python 3.9 / 3.10 or newer
+# (gunicorn also cannot run on Windows at all). Flask 2.x -> 3.x and Werkzeug 2 -> 3 are major upgrades.
+# Before adopting, trial-install on the VM (Python 3.12) and run the test suite there. README section 13 has the commands.
+Flask==3.1.3
+Flask-Cors==6.0.5
+Flask-SQLAlchemy==3.1.1
+SQLAlchemy==2.0.59
+Werkzeug==3.1.9
+gunicorn==27.0.1
+psycopg==3.3.10
