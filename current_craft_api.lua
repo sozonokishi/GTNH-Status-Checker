@@ -6,7 +6,7 @@ local computer = require("computer")
  
 
 --Setting up configurations
-local BASE_URL = "https://gtnh-status-checker.onrender.com"
+local BASE_URL = "https://gtnh-craft-xh-ml.duckdns.org"
 local API_ENDPOINT = BASE_URL .. "/update-crafts"
 local INVENTORY_BEGIN = BASE_URL .. "/inventory/begin"
 local INVENTORY_CHUNK = BASE_URL .. "/inventory/chunk"

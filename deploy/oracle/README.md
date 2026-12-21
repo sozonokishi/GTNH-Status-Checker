@@ -455,7 +455,7 @@ checked before the next one, and the previous step is never undone.
 To repeat the test run by hand (same safe way: empty environment, SQLite, no real database):
 
 ```bash
-cd /opt/gtnh && sudo -u gtnh env -i HOME=/opt/gtnh PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 /opt/gtnh-venv/bin/python tests/test_inventory.py | tail -3
+cd /opt/gtnh && sudo -u "$(sudo cat /var/lib/gtnh-deploy/app_user)" env -i HOME=/opt/gtnh PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 /opt/gtnh-venv/bin/python tests/test_inventory.py | tail -3
 ```
 
 The last line must be `FAILURES: none`.
