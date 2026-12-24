@@ -21,6 +21,13 @@ local SEND_BUDGET = 30         --no new inventory request starts later than this
                                --the rest of the upload continues next loop, so craft posts stay 60 s apart
 local DROP_LIMIT = 0.5         --an in-stock count below 50% of the last upload looks like a bad read
 local MAX_SKIPS = 3            --after this many skipped uploads in a row, upload with force=true
+--Craft requests and cancels from the dashboard
+local DONE_FILE = "/home/craft_commands.done" --commands (id@created_at) already run, so none runs twice (even after a restart)
+local COMMAND_BUDGET = 5       --seconds per loop for running new commands and waiting on their calculation
+local MAX_REQUEST = 2147483647 --largest amount one request may ask for
+--A failed request can read "not computing, not failed" for a moment (in-game probe 2026-12-24 first looked at
+--0.10 s), so wait this long before the first look, and this long again before believing it is running.
+local SETTLE_WAIT = 0.15
 
 local function readApiKey()
     local file, reason = io.open(API_KEY_FILE, "r")
@@ -85,7 +92,9 @@ end
 local function getCpuCrafts()
     local cpus = component.me_interface.getCpus()
     local data = {}
+    local names = {} --every CPU name, idle ones too ("" = unnamed), so the server can spot duplicates
     for _, cpu in ipairs(cpus) do
+        names[#names + 1] = cpu.name or ""
         --idle CPUs are skipped: each cpu method costs about 0.05 s and the server ignores idle entries
         if cpu.busy == true then
             --getting all the relevant data
@@ -103,13 +112,13 @@ local function getCpuCrafts()
                     ["finalOutput"]=finalOutput,
                     ["isBusy"]=isBusy,
                     ["pendingItems"]=pendingItems,
-                    ["cpu_name"]=cpu.name --not used by the server yet (phase 2: cancel by CPU name)
+                    ["cpu_name"]=cpu.name --used to cancel a craft and to see when a requested one ends
                 }
             )
         end
     end
 
-    return data
+    return data, names
 end
 
 
@@ -351,18 +360,441 @@ local function inventoryStep(loopStart)
 end
 
 
+--Craft requests and cancels
+--
+--The reply to the craft post may carry commands; what happened to them goes back in the next posts until the
+--server lists the id in "acked". id@created_at is written to DONE_FILE before anything is started, so a command
+--never runs twice, and an id the server hands out again (new created_at) is not mistaken for the old command.
+--Anything that goes wrong is reported as "rejected", never as success.
+
+local results = {}  --id -> result waiting for the server to acknowledge it
+local jobs = {}     --id -> a crafting request that is still being calculated or crafted
+local done = {}     --id@created_at -> {fp=what the command was, state, message, cpu_name} (mirrors DONE_FILE)
+local latest = {}   --id -> the id@created_at seen last; results and jobs are kept by id and belong to that one
+local ignoreMissing = false --whether this pack's request() takes the ignoreMissing argument
+
+local function idKey(id)
+    if type(id) == "number" and id == math.floor(id) then return string.format("%.0f", id) end
+    if type(id) == "string" and id ~= "" and not id:find("%c") then return id end
+    return nil
+end
+
+local function plain(text)
+    return (tostring(text):gsub("[^\32-\126]", "?"):sub(1, 200))
+end
+
+local function loadDone()
+    local file = io.open(DONE_FILE, "r")
+    if not file then return end
+    local text = file:read("*a") or ""
+    file:close()
+    for line in text:gmatch("[^\n]+") do
+        local key, what, rest = line:match("^([^\t]+)\t([^\t]*)\t?(.*)$")
+        if key == nil then
+            done[line] = done[line] or {} --a cut-off line still counts as "already started"
+        elseif what == "running" or what == "rejected" or what == "ended" then
+            local cpuName, message = rest:match("^([^\t]*)\t(.*)$")
+            done[key] = done[key] or {}
+            done[key].state = what
+            done[key].cpu_name = cpuName ~= "" and cpuName or nil
+            done[key].message = message
+        else
+            done[key] = done[key] or {}
+            if what == "start" then done[key].fp = rest end
+        end
+    end
+end
+
+--Returns true only if the line is really on disk.
+local function appendDone(...)
+    local ok, written = pcall(function(...)
+        local file = assert(io.open(DONE_FILE, "a"))
+        --the leading newline keeps a line that was cut off earlier from swallowing this one
+        local good = file:write("\n" .. table.concat({...}, "\t") .. "\n") and file:flush()
+        file:close()
+        return good and true or false
+    end, ...)
+    return ok and written
+end
+
+local function report(key, id, state, message, cpuName)
+    results[key] = {["id"]=id, ["state"]=state, ["message"]=message and plain(message) or "", ["cpu_name"]=cpuName}
+    local full = latest[key]
+    local entry = full and done[full]
+    if state ~= "starting" and entry then
+        entry.state, entry.message, entry.cpu_name = state, results[key].message, cpuName
+        if not appendDone(full, state, (tostring(cpuName or ""):gsub("%c", " ")), results[key].message) then
+            print("Commands: could not save the result of " .. key)
+        end
+    end
+end
+
+--"mod:item:3", "fluid:water", or "mod:item:3:<12 hex>" for an item with an NBT tag. CPU stacks never carry the
+--tag, so also returns the key without it.
+local function baseKey(itemKey)
+    local base = itemKey:match("^(.+:%-?%d+):" .. string.rep("%x", 12) .. "$")
+    if base then return base, true end
+    return itemKey, false
+end
+
+local function stackKey(stack)
+    if type(stack) ~= "table" or type(stack.name) ~= "string" then return nil end
+    if stack.damage == nil then return "fluid:" .. stack.name end
+    return stack.name .. ":" .. string.format("%.0f", stack.damage)
+end
+
+local function supportsIgnoreMissing(craftable)
+    local ok, doc = pcall(function() return tostring(craftable.request) end)
+    return ok and doc:find("ignoreMissing", 1, true) ~= nil
+end
+
+--Looks at one craftable's request() description. Returns true/false, or nil if there is no recipe to look at.
+local function detectIgnoreMissing()
+    local me = component.me_interface
+    local raw = me.getItemsInNetwork()
+    local tried = 0
+    for i = 1, #raw do
+        local entry = raw[i]
+        if entry.isCraftable then
+            local craftable = me.getCraftables({name=entry.name, damage=entry.damage})[1]
+            if craftable then return supportsIgnoreMissing(craftable) end
+            tried = tried + 1
+            if tried >= 5 then break end
+        end
+        if i % 500 == 0 then os.sleep(0) end
+    end
+    return nil
+end
+
+--Busy CPUs per name, CPUs per name, and the CPU list. Uses getCpus() alone: a call on a CPU costs about
+--0.05 s, the busy field costs nothing.
+local function busySnapshot()
+    local cpus = component.me_interface.getCpus()
+    local busy, named = {}, {}
+    for _, cpu in ipairs(cpus) do
+        local name = cpu.name or ""
+        named[name] = (named[name] or 0) + 1
+        if cpu.busy == true then busy[name] = (busy[name] or 0) + 1 end
+    end
+    return busy, named, cpus
+end
+
+--The CPU that took a new job: the one that became busy since the request and is making the item. nil if unsure.
+--Only newly busy CPUs are asked what they make. A job that had to be waited for (job.slow) asks every busy CPU
+--instead: by then a CPU that was busy may have finished and taken this job, so any second match means unsure.
+local function findCpu(job)
+    local busy, named, cpus = busySnapshot()
+    local claimed = {}
+    for _, other in pairs(jobs) do
+        if other ~= job and other.cpu_name then claimed[other.cpu_name] = true end
+    end
+    local found
+    for _, cpu in ipairs(cpus) do
+        local name = cpu.name or ""
+        local newly = (busy[name] or 0) > (job.before[name] or 0)
+        if cpu.busy == true and not claimed[name] and (newly or job.slow) then
+            local ok, out = pcall(cpu.cpu.finalOutput) --needs a crafting monitor on the CPU
+            if ok and stackKey(out) == job.base then
+                --a second match, or one that can't be told apart by name, could be where the job really is
+                if found or not newly or name == "" or named[name] ~= 1 then return nil end
+                found = name
+            end
+        end
+    end
+    return found
+end
+
+local function jobStatus(method)
+    local ok, value, why = pcall(method)
+    if not ok then error("cannot read the job status: " .. tostring(value), 0) end
+    return value, why
+end
+
+--Looks at one job and reports what changed. hasFailed goes first: a failed job also says it was canceled.
+local function checkJob(key)
+    local job = jobs[key]
+    local function finish(state, message, cpuName)
+        jobs[key] = nil
+        report(key, job.id, state, message, cpuName)
+    end
+    --True if the job is calculated and has not failed, been canceled or finished; otherwise reports what it is.
+    local function alive()
+        if jobStatus(job.status.isComputing) then
+            job.slow = true
+            if not job.running then report(key, job.id, "starting", "calculating") end
+            return
+        end
+        local failed, reason = jobStatus(job.status.hasFailed)
+        if failed then return finish("rejected", tostring(reason) .. " - missing ingredients or no free CPU") end
+        local canceled, why = jobStatus(job.status.isCanceled)
+        if canceled then
+            if why == "job lost" then return finish("ended", "ended while the computer was unloaded, result unknown") end
+            if job.running then return finish("ended", "cancelled", job.cpu_name) end
+            return finish("rejected", "canceled" .. (type(why) == "string" and (": " .. why) or ""))
+        end
+        if jobStatus(job.status.isDone) then return finish("ended", job.note .. "craft finished", job.cpu_name) end
+        return true
+    end
+    local ok, err = pcall(function()
+        if not alive() then return end
+        if not job.running then
+            os.sleep(SETTLE_WAIT)
+            if not alive() then return end --a failure can show up late; look twice before saying "running"
+            job.running = true
+            local found, name = pcall(findCpu, job)
+            job.cpu_name = found and name or nil
+            report(key, job.id, "running", job.note .. "crafting", job.cpu_name)
+        end
+        job.errors = 0
+    end)
+    if not ok then
+        job.errors = job.errors + 1
+        if job.errors >= 3 then
+            if job.running then
+                jobs[key] = nil --already reported as running; the server watches the CPU from here
+            else
+                finish("rejected", tostring(err) .. " - check in-game whether it started")
+            end
+        elseif not job.running then
+            report(key, job.id, "starting", "calculating")
+        end
+    end
+end
+
+local function checkJobs()
+    local keys = {}
+    for key in pairs(jobs) do keys[#keys + 1] = key end
+    for _, key in ipairs(keys) do
+        local ok, err = pcall(checkJob, key)
+        if not ok then print("Commands ERROR: " .. tostring(err)) end
+    end
+end
+
+--Drops the section-sign formatting codes (colour, bold, ...) from a label.
+local function stripFormat(label)
+    return (label:gsub("\194\167[0-9a-fk-orA-FK-OR]", ""))
+end
+
+--The server's label ready to compare, or nil if it is missing or the JSON library did not decode it properly
+--(a \uXXXX left in the text, or bytes that are not UTF-8).
+local function readableLabel(label)
+    if type(label) ~= "string" or label == "" then return nil end
+    if label:find("\\u%x%x%x%x") or label:find("u00%x%x") or (utf8 and not utf8.len(label)) then return nil end
+    return stripFormat(label)
+end
+
+--The one recipe for this item_key, or nil and why not. The label is only used for NBT items (tagged), to
+--tell variants apart.
+local function findCraftable(base, tagged, label)
+    local fluid = base:match("^fluid:(.+)$")
+    local name, damage = base:match("^(.+):(%-?%d+)$")
+    local filter
+    if fluid then
+        filter = {name=fluid}
+    elseif name then
+        filter = {name=name, damage=tonumber(damage)}
+    else
+        return nil, "unreadable item key"
+    end
+    local list = component.me_interface.getCraftables(filter)
+    if #list > 50 then return nil, "too many recipes match this item" end
+    local wanted = nil
+    if tagged then wanted = readableLabel(label) end
+    local found, matches, named, namedMatches = nil, 0, nil, 0
+    for i = 1, #list do
+        local stack = list[i].getStack()
+        --checked again here, so a filter the game ignored can never craft the wrong thing
+        if stackKey(stack) == base and (fluid or stack.hasTag == nil or stack.hasTag == tagged) then
+            found, matches = list[i], matches + 1
+            if wanted and type(stack.label) == "string" and stripFormat(stack.label) == wanted then
+                named, namedMatches = list[i], namedMatches + 1
+            end
+        end
+    end
+    if namedMatches == 1 then return named end
+    if matches > 1 then return nil, "several recipes match (NBT variants), cannot tell them apart" end
+    if matches == 1 then
+        if wanted then return nil, "the only recipe has a different name (another NBT variant)" end
+        return found
+    end
+    if fluid then return nil, "fluid requests not supported yet (no recipe found for this fluid)" end
+    return nil, "no crafting recipe found for this item"
+end
+
+local function runRequest(key, id, payload, deadline)
+    local amount = payload.amount
+    if type(amount) ~= "number" or amount ~= math.floor(amount) or amount < 1 or amount > MAX_REQUEST then
+        return report(key, id, "rejected", "amount must be a whole number from 1 to " .. MAX_REQUEST)
+    end
+    if type(payload.item_key) ~= "string" then return report(key, id, "rejected", "no item_key") end
+    local base, tagged = baseKey(payload.item_key)
+    local craftable, why = findCraftable(base, tagged, type(payload.label) == "string" and payload.label or nil)
+    if not craftable then return report(key, id, "rejected", why) end
+
+    ignoreMissing = supportsIgnoreMissing(craftable)
+    local args, note = {math.floor(amount), true, ""}, ""
+    if ignoreMissing then
+        args[4] = payload.ignore_missing == true
+    elseif payload.ignore_missing == true then
+        note = "ignore-missing not supported here, used standard mode; "
+    end
+    local before = busySnapshot()
+    local ok, status, reason = pcall(craftable.request, table.unpack(args))
+    if not ok or not status then
+        return report(key, id, "rejected", "request refused: " .. tostring(ok and reason or status))
+    end
+    jobs[key] = {id=id, status=status, base=base, before=before, note=note, errors=0}
+    os.sleep(SETTLE_WAIT)
+    while true do
+        checkJob(key)
+        local job = jobs[key]
+        if not job or job.running or computer.uptime() >= deadline then return end
+        os.sleep(0.5)
+    end
+end
+
+local function runCancel(key, id, payload)
+    local cpuName, itemKey = payload.cpu_name, payload.item_key
+    if type(cpuName) ~= "string" or cpuName == "" then return report(key, id, "rejected", "no CPU name") end
+    if type(itemKey) ~= "string" then return report(key, id, "rejected", "no item_key") end
+    local found, matches = nil, 0
+    for _, cpu in ipairs(component.me_interface.getCpus()) do
+        if cpu.name == cpuName then found, matches = cpu, matches + 1 end
+    end
+    if matches == 0 then return report(key, id, "rejected", "no CPU has that name") end
+    if matches > 1 then return report(key, id, "rejected", "several CPUs have that name") end
+    if found.busy ~= true then return report(key, id, "rejected", "that CPU is not crafting anything") end
+    local output, why = found.cpu.finalOutput()
+    if type(output) ~= "table" then
+        return report(key, id, "rejected", "cannot see what that CPU is crafting: " .. tostring(why))
+    end
+    local base, tagged = baseKey(itemKey)
+    local wanted = nil
+    if tagged then wanted = readableLabel(payload.label) end
+    if stackKey(output) ~= base
+        or (wanted and (type(output.label) ~= "string" or stripFormat(output.label) ~= wanted)) then
+        return report(key, id, "rejected", "that CPU is now crafting something else")
+    end
+    if found.cpu.cancel() == true then return report(key, id, "ended", "cancelled") end
+    return report(key, id, "rejected", "the game did not cancel it (the CPU had nothing to cancel)")
+end
+
+local function handleCommand(command, deadline)
+    if type(command) ~= "table" then return end
+    local id = command.id
+    local key = idKey(id)
+    if key == nil then return end
+    local payload = type(command.payload) == "table" and command.payload or {}
+    --the server reuses ids after a database reset, so created_at is part of what identifies a command
+    local created = command.created_at
+    if type(created) ~= "string" or created == "" or created:find("%c") then
+        jobs[key], latest[key] = nil, nil
+        results[key] = {["id"]=id, ["state"]="rejected", ["message"]="command has no created_at; not run"}
+        return
+    end
+    local full = key .. "@" .. created
+    if latest[key] ~= full then
+        --another command under the same id: nothing known about the earlier one may be reported for this one
+        jobs[key], results[key] = nil, nil
+        latest[key] = full
+    end
+    local fp = plain(tostring(command.kind) .. "|" .. tostring(payload.item_key) .. "|" ..
+        tostring(command.kind == "cancel" and payload.cpu_name or idKey(payload.amount) or payload.amount))
+
+    local old = done[full]
+    if old then --already started once: never run it again, only repeat what is known about it
+        if old.fp and old.fp ~= fp then
+            results[key] = {["id"]=id, ["state"]="rejected", ["cpu_name"]=nil,
+                ["message"]="this command id was already used for another command; not run"}
+        elseif jobs[key] and not jobs[key].running then
+            report(key, id, "starting", "calculating")
+        elseif old.state then
+            results[key] = {["id"]=id, ["state"]=old.state, ["message"]=old.message or "", ["cpu_name"]=old.cpu_name}
+        elseif command.kind == "request" then
+            report(key, id, "running", "started, result unknown")
+        else
+            report(key, id, "rejected", "cancel was started but the result is unknown; check the CPU in-game")
+        end
+        return
+    end
+    --out of time: leave it for the next loop (the server sends it again)
+    if computer.uptime() >= deadline then return end
+
+    if not appendDone(full, "start", fp) then
+        report(key, id, "rejected", "could not write " .. DONE_FILE .. ", so it was not run")
+        return
+    end
+    done[full] = {fp=fp}
+    local ok, err = pcall(function()
+        if command.kind == "request" then
+            runRequest(key, id, payload, deadline)
+        elseif command.kind == "cancel" then
+            runCancel(key, id, payload)
+        else
+            report(key, id, "rejected", "unknown command kind")
+        end
+    end)
+    if not ok and not jobs[key] then report(key, id, "rejected", "script error: " .. tostring(err)) end
+end
+
+--Takes the decoded reply of the craft post: forgets acknowledged results, then runs the commands.
+local function commandStep(reply)
+    if type(reply.acked) == "table" then
+        for _, id in pairs(reply.acked) do
+            local key = idKey(id)
+            if key then results[key] = nil end
+        end
+    end
+    if type(reply.commands) ~= "table" then return end
+    local deadline = computer.uptime() + COMMAND_BUDGET
+    for _, command in ipairs(reply.commands) do
+        local ok, err = pcall(handleCommand, command, deadline)
+        if not ok then print("Commands ERROR: " .. tostring(err)) end
+    end
+end
+
+--An empty list is written out by hand, since json libraries differ on how they encode an empty table.
+local function jsonList(list)
+    if #list == 0 then return "[]" end
+    return json.encode(list)
+end
+
+--The body of the craft post. `cpus` is the already encoded list.
+local function craftBody(cpus, names)
+    local keys = {}
+    for key in pairs(results) do keys[#keys + 1] = key end
+    table.sort(keys)
+    local list = {}
+    for _, key in ipairs(keys) do list[#list + 1] = results[key] end
+    return '{"cpus":' .. cpus .. ',"cpu_names":' .. jsonList(names) ..
+        ',"client":{"version":2,"ignore_missing":' .. tostring(ignoreMissing) .. '}' ..
+        ',"command_results":' .. jsonList(list) .. '}'
+end
+
+
 --Main script
+loadDone()
+do
+    local ok, supported = pcall(detectIgnoreMissing)
+    ignoreMissing = ok and supported == true
+    print("Ignore-missing requests: " ..
+        ((not ok or supported == nil) and "unknown (no recipe to check)" or supported and "supported" or "not supported"))
+end
+
 while true do
     local loopStart = computer.uptime()
-    local data = getCpuCrafts()
+    checkJobs() --before the CPUs are read, so a "running" result never goes out with an older CPU list
+    local data, names = getCpuCrafts()
     print('got data')
-    local payload = dataSerializer(data)
+    local payload = craftBody(dataSerializer(data), names)
     print('got payload')
 
     local success, response = pcall(sendPayload, payload)
 
     if success == true and response:find('"Success"', 1, true) then
         print("Completed sending information")
+        local ok, err = pcall(function() commandStep(json.decode(response)) end)
+        if not ok then print("Commands ERROR: " .. tostring(err)) end
     else
         --a wrong or missing key ends up here (HTTP 401)
         print("ERROR, something went wrong", response)
