@@ -56,3 +56,12 @@ The old page's orange `#b66b49` can survive as a small brand mark only. It is no
   - all with square corners and 12px text.
 - **Highlights** keep their meaning colours (stuck amber/red, completed green, drops red) as a thin left border or a title colour, not as big coloured blocks.
 - **Charts:** thin lines in cyan or blue on the surface, with hairline gridlines. No rounded caps.
+
+## Craft requests and cancels (2026-12-24)
+Code: `gtnh-dashboard/src/dashboard/ControlUi.tsx`; server behaviour: `design-v2.md` sections 6-7. These are build choices the owner can change.
+
+- **Request:** a "Request craft" button in the item window, shown when logged in and the item is craftable. A click on a `Craft` slot still opens the item window, so history and Favourite stay reachable.
+- **Requests panel:** logged in only. Top of Dashboard and Crafts; bottom of Inventory, because above it a changing height would change the measured page size. 3 rows, then "Show all".
+- **Cancel:** on Crafts rows and Dashboard Stuck rows, not on Watched. Beside the row, or under it on a phone. Disabled with a reason when the CPU is unnamed or its name is shared.
+- **States** are words in a bordered chip, never colour alone. The server's message is shown as written. No state is treated as final: a timed-out "rejected" can still change.
+- **Polling** (`GET /commands`, logged in only): 10 s while something is queued or starting, otherwise 60 s; paused while idle.

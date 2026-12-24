@@ -506,3 +506,47 @@ html { overflow-y: scroll; } /* reserve the scrollbar, so the inventory grid mea
 .mg-remove:hover { background: var(--raised); color: var(--text); }
 @media (max-width: 640px) { .mg-remove { width: 32px; height: 32px; } .mg-row { min-height: 32px; } }
 .manage .hint, .manage .net-note { font-size: 12px; }
+
+/* ---- control login, requests and cancels ---- */
+.login-btn { min-height: 32px; margin-left: auto; }
+.btn.primary { background: var(--accent); color: var(--on-accent); font-weight: 600; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4); }
+.btn.primary:hover:not(:disabled) { background: #67e8f9; }
+.btn.danger { background: #5c1f1f; color: #fde2e2; border: 1px solid var(--bad); }
+.btn.danger:hover:not(:disabled) { background: #7a2929; }
+.btn.primary:disabled, .btn.danger:disabled { background: var(--raised); color: #6b6b72; border-color: var(--line); }
+.control-modal { width: min(420px, calc(100vw - 24px)); }
+.dlg-title { font-family: var(--font-pixel); font-size: 15px; margin-bottom: 10px; }
+.dlg-item { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.dlg-name { overflow-wrap: anywhere; }
+.field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; font-size: 12px; color: var(--muted); }
+/* 16px: phones zoom the page when a smaller input takes focus */
+.field input { width: 100%; min-width: 0; min-height: 36px; padding: 6px 10px; background: var(--sunken); border: 1px solid var(--hair); box-shadow: inset 1px 1px 0 #0b0c0d; color: var(--text); font: inherit; font-size: 16px; }
+.field input[aria-invalid="true"] { border-color: var(--bad); }
+.dlg-error { color: var(--bad); margin-top: 8px; overflow-wrap: anywhere; }
+.dlg-error:empty { margin: 0; }
+.dlg-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.dlg-actions .btn { min-height: 36px; }
+.request-btn { min-height: 32px; margin-top: 8px; }
+/* a craft row with its Cancel button beside it (below it on a phone) */
+.craft-line { display: flex; align-items: center; min-width: 0; }
+.craft-line > :first-child { flex: 1; min-width: 0; }
+.craft-line.ruled { border-bottom: 1px solid var(--hair); }
+.craft-line.ruled > .crow { border-bottom: 0; }
+.hl li.open > .craft-line { background: var(--raised); }
+.hl li.open > .detail { border-bottom: 0; }
+.cancel-wrap { flex: none; padding: 0 4px; }
+.cancel-btn { min-height: 32px; }
+.cancel-btn:disabled { pointer-events: none; } /* let the tap or hover reach the tooltip */
+@media (max-width: 640px) {
+  .craft-line { flex-direction: column; align-items: stretch; }
+  .cancel-wrap { align-self: flex-end; padding: 0 4px 6px; }
+}
+.requests .net-note { margin: 0 0 8px; }
+.cmd-list.expanded { max-height: min(420px, 60vh); overflow-y: auto; }
+.cmd-row { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-top: 1px solid var(--hair); }
+.cmd-msg { display: block; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.cmd-msg.failed { color: var(--warn); }
+.state-chip { flex: none; max-width: 45%; overflow-wrap: anywhere; display: inline-block; padding: 0 6px; font-size: 12px; line-height: 18px; border: 1px solid var(--line); color: var(--muted); }
+.state-chip.queued, .state-chip.starting { color: var(--accent); border-color: var(--accent); }
+.state-chip.running { color: var(--good); border-color: rgb(74 222 128 / 0.5); }
+.state-chip.rejected, .state-chip.expired { color: var(--bad); border-color: var(--bad); font-weight: 600; }

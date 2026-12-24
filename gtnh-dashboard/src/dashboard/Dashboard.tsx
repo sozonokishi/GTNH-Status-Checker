@@ -35,6 +35,7 @@ import { keyOf, MAX_EXCLUDE, usePrefs } from './prefs'
 import type { ListId } from './prefs'
 import { mergeChunks, queryByKeys } from './invQuery'
 import Watched from './Watched'
+import { CancelButton, ControlProvider, LoginControl, RequestButton, RequestsPanel } from './ControlUi'
 
 const ENDED_EXPLAIN = (
   <>
@@ -140,6 +141,7 @@ export default function Dashboard() {
 
   return (
     <ManageContext.Provider value={(tab) => (setManageTab(tab ?? 'items'), setManageOpen(true))}>
+    <ControlProvider>
       {/* craft feed only: not on the Inventory page, which isn't built from it */}
       {/* one sticky stack: the red feed warning on top, the calm idle notice below it; both can show */}
       <div className="banners" ref={bannersRef}>
@@ -203,6 +205,7 @@ export default function Dashboard() {
               )}
             </div>
           )}
+          <LoginControl />
         </header>
 
         {down && (
@@ -216,6 +219,8 @@ export default function Dashboard() {
             <b>{skipped}</b> crafting {skipped === 1 ? 'CPU' : 'CPUs'} couldn't be read in the last report, so {skipped === 1 ? 'a craft' : 'some crafts'} may be missing below.
           </p>
         )}
+
+        {page !== 'inventory' && <RequestsPanel now={now} />}
 
         {page === 'dashboard' && (
           <div className="dash-stack">
@@ -249,6 +254,8 @@ export default function Dashboard() {
         {page === 'inventory' && (
           <>
             <Inventory totals={summary.data?.totals ?? null} now={now} onItem={openItem} selected={selected?.item_key ?? null} />
+            {/* under the inventory: above it, a changing height would change the measured page size */}
+            <RequestsPanel now={now} />
           </>
         )}
 
@@ -264,6 +271,7 @@ export default function Dashboard() {
       <ItemModal selected={selected} onClose={() => setSelected(null)} />
       <ManageDialog open={manageOpen} tab={manageTab} onClose={() => setManageOpen(false)} />
     </div>
+    </ControlProvider>
     </ManageContext.Provider>
   )
 }
@@ -539,7 +547,7 @@ function Highlights({
           </h2>
           <ul className={listCls('stuck')}>
             {visibleStuck.map((c) => (
-              <StuckItem key={c.craft_id} craft={c} threshold={threshold} detail={details[c.craft_id]} detailFailed={!!failed[c.craft_id]} />
+              <StuckItem key={c.craft_id} craft={c} rows={crafts.data?.data ?? []} threshold={threshold} detail={details[c.craft_id]} detailFailed={!!failed[c.craft_id]} />
             ))}
           </ul>
           {more('stuck', stuck.length)}
@@ -714,7 +722,7 @@ function CraftStatus({ minutes, threshold }: { minutes: number; threshold: numbe
   )
 }
 
-function StuckItem({ craft: c, threshold, detail, detailFailed }: { craft: CraftRow; threshold: number; detail?: CraftDetailResponse; detailFailed: boolean }) {
+function StuckItem({ craft: c, rows, threshold, detail, detailFailed }: { craft: CraftRow; rows: CraftRow[]; threshold: number; detail?: CraftDetailResponse; detailFailed: boolean }) {
   const [open, setOpen] = useState(false)
   const p = usePrefs()
   const st = p.stateOf('crafts', keyOf(c, c.output_label))
@@ -723,6 +731,7 @@ function StuckItem({ craft: c, threshold, detail, detailFailed }: { craft: Craft
   //so several open crafts stay easy to tell apart.
   return (
     <li className={(open ? 'open' : '') + (st === 'ignore' ? ' is-ignored' : '') || undefined}>
+      <div className="craft-line">
       <button className="hl-row boxed" onClick={() => setOpen(!open)} aria-expanded={open}>
         <Slot itemKey={keyOf(c, c.output_label)} label={c.output_label} size={c.remaining_size} px={32} note="Remaining" noAmount />
         <div className="hl-text">
@@ -735,6 +744,8 @@ function StuckItem({ craft: c, threshold, detail, detailFailed }: { craft: Craft
         <CraftStatus minutes={c.stuck_count} threshold={threshold} />
         <span className={'chev' + (open ? ' open' : '')} aria-hidden />
       </button>
+      <CancelButton craft={c} rows={rows} />
+      </div>
       {open && (
         <div className="detail">
           <Detail detail={detail} failed={detailFailed} actions={<CraftPrefs craft={c} />} />
@@ -791,6 +802,7 @@ function Crafts({
             const st = p.stateOf('crafts', keyOf(c, c.output_label))
             return (
               <Fragment key={c.craft_id}>
+                <div className="craft-line ruled">
                 <button
                   id={`craft-${c.craft_id}`}
                   className={'crow' + (st === 'ignore' ? ' is-ignored' : '')}
@@ -809,6 +821,8 @@ function Crafts({
                   <CraftStatus minutes={c.stuck_count} threshold={threshold} />
                   <span className={'chev' + (open ? ' open' : '')} aria-hidden />
                 </button>
+                <CancelButton craft={c} rows={crafts.data?.data ?? []} />
+                </div>
                 {open && (
                   <div className="detail" style={{ boxShadow: `inset 3px 0 0 0 ${color}` }}>
                     <Detail detail={detail} failed={!!failed[c.craft_id]} actions={<CraftPrefs craft={c} />} />
@@ -1474,6 +1488,7 @@ function ItemHistory({ item, onClose }: { item: ItemRef; onClose: () => void }) 
         Close
       </button>
     </div>
+    <RequestButton item={item} />
     <PrefButtons
       list="items"
       entry={{ key: item.item_key, label: item.label, kind: item.kind }}

@@ -1,4 +1,5 @@
-// Typed access to the backend (read-only GETs) and the small polling hooks built on it.
+// Typed access to the backend and the small polling hooks built on it. Everything public is read-only; the only writes are
+// the logged-in ones in control.tsx.
 import { useEffect, useRef, useState } from 'react'
 import type { CraftDetailResponse } from './types'
 import { idle, useIdle } from './idle'
@@ -13,32 +14,36 @@ const DEDUPE_MS = 10_000 // a craft detail fetched this recently is not fetched 
 
 export class ApiError extends Error {
   status: number | null // null: the request never got an answer (offline, timeout, CORS, DNS)
-  constructor(status: number | null, message: string) {
+  retryAfter: number | null // seconds, on a 429 from /login
+  constructor(status: number | null, message: string, retryAfter: number | null = null) {
     super(message)
     this.status = status
+    this.retryAfter = retryAfter
   }
 }
 
-async function request<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+async function request<T>(path: string, body: unknown, signal?: AbortSignal, token?: string): Promise<T> {
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS)
   const onAbort = () => ctrl.abort()
   signal?.addEventListener('abort', onAbort)
   try {
-    const init: RequestInit =
-      body === undefined
-        ? { signal: ctrl.signal, headers: { Accept: 'application/json' } }
-        : { method: 'POST', signal: ctrl.signal, headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+    const headers: Record<string, string> = { Accept: 'application/json' }
+    if (token) headers.Authorization = `Bearer ${token}`
+    if (body !== undefined) headers['Content-Type'] = 'application/json'
+    const init: RequestInit = { signal: ctrl.signal, headers, ...(body !== undefined ? { method: 'POST', body: JSON.stringify(body) } : {}) }
     const r = await fetch(API_BASE + path, init)
     if (!r.ok) {
       let msg = `HTTP ${r.status}`
+      let retryAfter: number | null = null
       try {
         const body = await r.json()
         if (typeof body?.message === 'string') msg = body.message
+        if (typeof body?.retry_after === 'number') retryAfter = body.retry_after
       } catch {
         // not JSON (e.g. a gateway error page): keep the status text
       }
-      throw new ApiError(r.status, msg)
+      throw new ApiError(r.status, msg, retryAfter)
     }
     return (await r.json()) as T
   } catch (e) {
@@ -54,6 +59,9 @@ async function request<T>(path: string, body: unknown, signal?: AbortSignal): Pr
 export const getJson = <T,>(path: string, signal?: AbortSignal) => request<T>(path, undefined, signal)
 // Only for read-only queries whose input is too big for a URL (POST /inventory/query). It changes nothing on the server.
 export const postJson = <T,>(path: string, body: unknown, signal?: AbortSignal) => request<T>(path, body, signal)
+// With the control login's bearer token: GET when `body` is undefined, else POST. The browser's own cache does the
+// ETag / 304 revalidation (the server marks these answers no-cache).
+export const authJson = <T,>(path: string, token: string, body?: unknown, signal?: AbortSignal) => request<T>(path, body, signal, token)
 
 // ---- hooks
 

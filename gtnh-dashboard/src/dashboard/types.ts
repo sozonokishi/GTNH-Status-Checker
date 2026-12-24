@@ -13,6 +13,7 @@ export interface CraftRow {
   remaining_size: number
   stuck_count: number // consecutive 1-minute snapshots without progress
   batch_id?: number
+  cpu_name?: string | null // null: unnamed CPU; absent: a server from before the column
 }
 export interface SkippedCpu {
   entry: number
@@ -42,6 +43,7 @@ export interface CraftDetailResponse {
   stuck_count: number
   stuck: boolean
   stuck_threshold: number
+  cpu_name?: string | null
   active: SubItem[]
   pending: SubItem[]
 }
@@ -180,4 +182,36 @@ export interface ItemRef {
   size: number
   name?: string
   craftable?: boolean
+}
+
+// GET /commands and the two command POSTs (commands.py). Control login only.
+export type CommandState = 'queued' | 'starting' | 'running' | 'ended' | 'rejected' | 'expired'
+export interface Command {
+  id: number
+  kind: 'request' | 'cancel'
+  client_request_id: string
+  state: CommandState
+  message: string | null
+  cpu_name: string | null
+  item_key: string | null
+  label: string | null
+  amount: number | null // requests only
+  ignore_missing: boolean | null
+  created_at: string
+  sent_at: string | null
+  updated_at: string
+  finished_at: string | null
+}
+export interface GameInfo {
+  last_post_age_s: number | null // whole minutes, in seconds
+  commands_supported: boolean
+  ignore_missing_supported: boolean | null
+}
+export interface CommandsResponse {
+  commands: Command[] // newest first
+  game: GameInfo
+}
+export interface CommandReply {
+  status: 'Success'
+  command: Command
 }
