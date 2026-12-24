@@ -54,9 +54,11 @@ def shrink_response(response):
     if request.method == "GET" and response.status_code == 200:
         body = response.get_data()
         #weak: the same data may be sent plain or gzipped, which are different bytes
-        etag = 'W/"' + hashlib.sha1(body).hexdigest()[:27] + '"'
+        #(an endpoint that already set its own, so it could answer 304 without building the body, keeps it)
+        etag = response.headers.get("ETag") or 'W/"' + hashlib.sha1(body).hexdigest()[:27] + '"'
         response.headers["ETag"] = etag
-        response.headers["Cache-Control"] = "no-cache" #the browser may store it but must ask before every reuse
+        #the browser may store it but must ask before every reuse (an endpoint that set its own, stricter value keeps it)
+        response.headers.setdefault("Cache-Control", "no-cache")
         if etag_matches(request.headers.get("If-None-Match"), etag):
             response.status_code = 304
             response.set_data(b"")

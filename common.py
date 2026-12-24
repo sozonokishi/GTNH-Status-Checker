@@ -67,6 +67,17 @@ def env_float(name, default, minimum, maximum):
     return min(maximum, max(minimum, value))
 
 
+def storable_text(text):
+    #Postgres refuses NUL in text, and a lone surrogate (e.g. "\ud800") can't be encoded; either would 500 the request
+    if "\x00" in text:
+        return False
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def utc_now_naive():
     return datetime.now(UTC).replace(tzinfo=None)
 

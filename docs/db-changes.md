@@ -77,6 +77,23 @@ Hazards to plan around. Never just run `pg_restore --data-only` against live:
 - The dump also resets the id sequences to their values at dump time. Restoring them while newer rows exist makes the next craft post fail on a duplicate id (HTTP 500 every minute) until the sequences are fixed with `setval`.
 - Safer pattern: restore into a scratch schema or table, then `INSERT ... SELECT` only the missing rows, then check the sequences.
 
+## Pending (not run yet)
+
+**2026-12-24, `docs/sql/2026-12-24-craft-commands.sql`** (craft request / cancel): adds nullable `crafts.cpu_name VARCHAR(255)` and the new tables `commands` and `game_caps`, both with row level security on and no policies. Additive, no rewrite. Move this to the log once it has run.
+
+1. **Backup first:** run the pg_dump block above, changing the file name to `/backup/crafts-subitems-2026-12-24.dump` so the 2026-12-07 dump is not overwritten. (The two new tables hold nothing yet.)
+2. Stop the sequence here if the dump failed. Otherwise run the SQL file in the Supabase SQL editor (check, change, readback).
+3. The Supabase SQL editor shows only the last result, so run **each readback query one at a time**. Share the five readback results (3a to 3e in the file): the column; 18 columns over the two tables; 3 indexes; `rowsecurity = true`, `forced = false` and the table owner on both; no privileges for `anon` / `authenticated`. The owner must be the role in `DATABASE_URL` (for the pooler user `postgres.<project-ref>` that is `postgres`); any other role would see no rows and fail to write.
+4. Only after that: deploy the new code. **Deploying first breaks the craft feed** (every post and craft read would fail on the missing column). If the column or a table is missing, the app logs a `DATABASE SCHEMA IS OUT OF DATE` error at startup, naming the file, and `/summary` answers 503, so `gtnh-deploy` fails its health check and puts the previous version back (check `journalctl -u gtnh`).
+   - While the schema is out of date the app does not run `db.create_all()`, so it never creates these tables without row level security.
+5. Then update the in-game script (the old server refuses its new body, the new server accepts both).
+
+**Rolling it back**, in this order:
+
+1. **Script first:** put the old script back in-game. The old server refuses the new script's posts.
+2. **Then the server:** `sudo gtnh-deploy --rollback` (it goes back one deploy; after several, give the commit hash instead). The old code never names the new column or tables, so it runs with them in place.
+3. **Optionally, last:** the SQL undo at the end of the file. It deletes the command history and anything queued. A recreated `commands` table numbers from 1 again; this is safe because the script keys its done-file on id + `created_at`. Deleting `/home/craft_commands.done` in-game is still fine.
+
 ## Log
 
 | Date | Change | Run by | Readback |

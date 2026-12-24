@@ -21,6 +21,9 @@ class Crafts(db.Model):
     #item_key (B2, 2026-12-07): same id as inventory ("name:damage", or "fluid:name" for fluids, which CPU stacks report
     #with no damage). NULL for rows from before B2, or when the script sent no usable name. Live column added by hand (B1 SQL).
     item_key = db.Column(db.String(320), default=None)
+    #in-game name of the CPU running the craft, needed to cancel it. NULL: unnamed, or a row from before 2026-12-24.
+    #Live column added by hand (docs/sql/2026-12-24-craft-commands.sql), BEFORE this code is deployed.
+    cpu_name = db.Column(db.String(MAX_NAME_LEN), default=None)
 
     pending = db.relationship("PendingItems", back_populates="crafts", cascade="all, delete-orphan")
     active = db.relationship("ActiveItems", back_populates="crafts", cascade="all, delete-orphan")
@@ -156,3 +159,38 @@ class InventoryItem(db.Model):
     #label without Minecraft formatting codes (section sign + one character), for search and A-Z sort. Filled on upload
     #since B4; the live column came with the B1 SQL (nullable TEXT). Reads fall back to label while it is null.
     plain_label = db.Column(db.Text)
+
+
+class Command(db.Model):
+    """A craft request or cancel from the dashboard (design-v2 section 7). No user identity, no address.
+    This and GameCaps are also written out in docs/sql/2026-12-24-craft-commands.sql (how the live tables are made):
+    change both together."""
+    __tablename__ = "commands"
+    #SQLite would reuse the id of a deleted row. (Postgres doesn't, unless the table is recreated or restored; the in-game
+    #script therefore remembers id + created_at, see design-v2 7.3.)
+    __table_args__ = {"sqlite_autoincrement": True}
+
+    id = db.Column(db.Integer, primary_key=True)
+    base_id = db.Column(db.Integer, nullable=False, default=DEFAULT_BASE_ID)
+    kind = db.Column(db.String(8), nullable=False)              #'request' or 'cancel'
+    client_request_id = db.Column(db.String(64), nullable=False, unique=True)
+    payload = db.Column(db.Text, nullable=False)                #JSON, what the game is sent
+    state = db.Column(db.String(8), nullable=False)             #queued, starting, running, ended, rejected, expired
+    message = db.Column(db.Text)
+    reason = db.Column(db.String(8))                            #'timeout' / 'inferred': set by the server, not by the game
+    cpu_name = db.Column(db.String(MAX_NAME_LEN))
+    created_at = db.Column(db.DateTime, nullable=False)         #all naive UTC
+    sent_at = db.Column(db.DateTime)
+    updated_at = db.Column(db.DateTime, nullable=False)         #last state change or report from the game
+    finished_at = db.Column(db.DateTime)
+
+
+class GameCaps(db.Model):
+    """What the in-game script last said about itself (only the newer body form sends this)."""
+    __tablename__ = "game_caps"
+
+    base_id = db.Column(db.Integer, primary_key=True, autoincrement=False)
+    version = db.Column(db.Integer)
+    ignore_missing = db.Column(db.Boolean)                      #NULL: not reported
+    cpu_names_json = db.Column(db.Text)                         #every CPU's name, idle ones too, to spot duplicates
+    updated_at = db.Column(db.DateTime, nullable=False)

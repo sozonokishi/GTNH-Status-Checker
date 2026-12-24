@@ -6,7 +6,11 @@ The tests never touch the live database. They use a dummy API key and either a t
 
 ```
 python tests/test_inventory.py
+python tests/test_commands.py
 ```
+
+Two files: inventory and craft feed; login, commands and `cpu_name`. Run both. They share the database guard in `tests/testdb.py`.
+`setup.sh` and `gtnh-deploy` on the server run only `test_inventory.py`.
 
 On this workstation, use the anaconda python with its `Library/bin` on PATH. Otherwise `sqlite3` fails to load (a DLL error).
 
@@ -23,6 +27,7 @@ Needs Docker Desktop running and the `psycopg[binary]` package. Postgres 17 is u
    ```
    TEST_DATABASE_URL=postgresql+psycopg://postgres:localtest@127.0.0.1:55432/gtnh_test?connect_timeout=5 python tests/test_inventory.py
    ```
+   Then the same with `tests/test_commands.py`, one after the other (they share the database).
    - The first output line says which database is in use.
    - The script drops and recreates the app's own tables (crafts, sub-items, inventory) at the start.
    - It refuses: a host that is not localhost, 127.0.0.1 or ::1; a database not named `gtnh_test`; extra URL parameters such as `?host=`; PGHOST/PGHOSTADDR/PGSERVICE set in the environment; and, after connecting, any database with an `auth` schema (every Supabase database has one).

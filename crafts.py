@@ -5,7 +5,7 @@ import json
 
 from extensions import db
 from models import Crafts, PendingItems, ActiveItems, FeedStatus, CompletedCraft, DEFAULT_BASE_ID, MAX_NAME_LEN
-from common import require_write_key, error_reply, to_int, boolean_mapper, int_arg, utc_now_naive, env_int, MAX_INT32, MAX_INT64
+from common import require_write_key, error_reply, to_int, boolean_mapper, int_arg, utc_now_naive, env_int, storable_text, MAX_INT32, MAX_INT64
 
 crafts_bp = Blueprint("crafts", __name__)
 
@@ -20,15 +20,11 @@ SUBITEM_RETENTION_DAYS = env_int("SUBITEM_RETENTION_DAYS", 2, 1) #owner decision
 STUCK_THRESHOLD = env_int("STUCK_THRESHOLD", 5, 1)               #stuck_count at or above this = stuck (about that many minutes)
 
 
-def storable_text(text):
-    #Postgres refuses NUL in text, and a lone surrogate (e.g. "\ud800") can't be encoded; either would 500 the whole post
-    if "\x00" in text:
-        return False
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
+def valid_cpu_name(value):
+    """A CPU's in-game name, or None when it has none (or one that can't be stored)."""
+    if not isinstance(value, str) or not value or len(value) > MAX_NAME_LEN or not storable_text(value):
+        return None
+    return value
 
 
 def stack_item_key(stack):
@@ -124,6 +120,10 @@ def record_completions(prev_batch_id, prev_post_at, current_labels, now):
 @require_write_key
 def update_crafts():
     data = request.get_json(silent=True)
+    #two body forms: the bare CPU list (older script), or {"cpus": [...], "cpu_names", "client", "command_results"}
+    envelope = None
+    if isinstance(data, dict) and "cpus" in data:
+        envelope, data = data, data["cpus"]
     if data == {}:
         data = [] #some Lua JSON libraries write an empty table as {}
     problem, skipped = check_cpu_list(data)
@@ -171,7 +171,8 @@ def update_crafts():
 
         #created_time is set here (not by the database default) so every row of one post shares one timestamp
         craft_row = Crafts(final_label=final_label, remaining_size=final_output["size"], stuck_count=stuck_count,
-                           batch_id=batch_id, created_time=now, item_key=stack_item_key(final_output))
+                           batch_id=batch_id, created_time=now, item_key=stack_item_key(final_output),
+                           cpu_name=valid_cpu_name(cpu.get("cpu_name")))
         db.session.add(craft_row)
         for item in cpu["pendingItems"]:
             db.session.add(PendingItems(pending_label=item["label"], pending_size=item["size"], created_time=now,
@@ -202,12 +203,22 @@ def update_crafts():
     feed.last_skipped_count = len(skipped)
     feed.last_skipped_json = json.dumps(skipped) if skipped else None
 
+    #Commands, in a savepoint: a fault there must never cost the craft feed. data, not cpus: skipped CPUs are busy too.
+    import commands #here, not at the top: commands imports this module
+    command_fields = {}
+    try:
+        with db.session.begin_nested():
+            command_fields = commands.handle_post(envelope, data, now)
+    except Exception:
+        current_app.logger.exception("update-crafts: command handling failed; the craft post was still stored")
+
     db.session.commit()
 
     reply = {"status":"Success", "message":"Received data."}
     if skipped:
         #still "Success" (the script only looks for that word), plus what was left out and why
         reply["skipped"] = skipped
+    reply.update(command_fields) #"commands" and "acked", only for the new body form
     return jsonify(reply)
 
 
@@ -298,7 +309,8 @@ def get_crafts():
             "item_key": craft.item_key,
             "remaining_size": craft.remaining_size,
             "batch_id": craft.batch_id,
-            "stuck_count": craft.stuck_count
+            "stuck_count": craft.stuck_count,
+            "cpu_name": craft.cpu_name #null: unnamed CPU, or a row from before the column
         }
         for craft in crafts_query
     ]
@@ -442,6 +454,7 @@ def get_crafts_detail(crafts_id):
         "stuck_count": craft.stuck_count,
         "stuck": stuck,
         "stuck_threshold": STUCK_THRESHOLD,
+        "cpu_name": craft.cpu_name,
         "active": sub_items(craft.active, "active", "active_label", "active_size"),
         "pending": sub_items(craft.pending, "pending", "pending_label", "pending_size"),
     })

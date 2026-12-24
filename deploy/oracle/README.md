@@ -235,6 +235,19 @@ DATABASE_URL=<paste the postgresql+psycopg://... string>
 UPDATE_API_KEY=<paste the key>
 ```
 
+**Optional settings** go in the same file, one per line. Restart afterwards (`sudo systemctl restart gtnh`).
+
+| Name | What it does |
+| --- | --- |
+| `CONTROL_API_KEY` | Password for craft request / cancel in the dashboard. A secret: 64 random characters, **not** the same as `UPDATE_API_KEY`. Unset or under 32 characters: request and cancel are switched off |
+| `TRUST_PROXY` | Set to `1` here: Caddy is in front, and without it the login lockout counts everyone as one address. Leave it unset when the app is not behind your own proxy |
+| `CONTROL_ORIGINS` | Comma-separated web origins allowed to log in and send commands. Default: the Vercel dashboard and `http://localhost:5173` |
+| `MAX_REQUEST_AMOUNT` | Largest amount one request may ask for. Unset: no cap |
+
+To make a key without it landing in your shell history, run `python3 -c "import secrets; print(secrets.token_urlsafe(48))"`, paste the output into the file in nano and into your password manager, then `clear`.
+
+Before deploying the version with request / cancel, run the database change in `docs/db-changes.md` ("Pending").
+
 Save with **Ctrl+O**, **Enter**, leave with **Ctrl+X**. Then check, without printing the secrets:
 
 ```bash
@@ -526,6 +539,7 @@ sudo gtnh-deploy
 ```
 
 It pulls the newest `main`, installs packages, restarts, waits until `/summary` answers 200, and prints the commit that is now running.
+`/summary` answers 503 (`Database schema is out of date.`) when a hand-run SQL file has not been run on the database, so such a deploy fails this check. Run the SQL first (`docs/db-changes.md`), then deploy again.
 - Before it changes anything it saves the list of installed packages (`pip freeze`). If installing packages fails, it puts the old code back **and reinstalls that saved list**, and does not restart anything.
 - **If the new version does not become healthy, the script rolls back by itself**: it puts the previous commit and the previous packages back, restarts, checks again, and tells you plainly whether the old version is running again.
   It still ends with an error, because the deploy you asked for did not happen. Read the log (`sudo journalctl -u gtnh -n 80 --no-pager`) to see why.
@@ -545,6 +559,7 @@ The script keeps a short history of the commits that ran successfully (`/var/lib
 instead of returning to the bad commit. A specific commit: `sudo gtnh-deploy <commit-hash>`.
 A later plain `sudo gtnh-deploy` goes to the newest `main` again, so fix or revert the bad commit on GitHub too.
 Rollback only changes code. If a deploy also changed the database structure, that is a separate step (see `docs/db-changes.md`).
+For the craft request / cancel release: put the old script back in-game **first**, then roll back the server, and only then (optionally) undo the SQL.
 
 **Trial-install the recommended package versions** (only when you decide to adopt `requirements.recommended.txt`; nothing in `requirements.txt` changes yet). These versions were never run on the dev PC
 (its Python is too old, and gunicorn cannot run on Windows), so test them on the VM first, in a throwaway environment that does not touch the running service:
@@ -667,6 +682,7 @@ not on any command line, and `setup.sh` never prints them.
 | `502 Bad Gateway` | gunicorn is down: `sudo journalctl -u gtnh -n 50 --no-pager`, then `sudo systemctl restart gtnh` |
 | Game gets `401` | `UPDATE_API_KEY` on the server differs from the game's key file |
 | Game cannot connect or reports an SSL/handshake error | Check `https://HOST/summary` from your PC works first. If it does, follow section 10 (Java and certificate trust); if the in-game test in 10c works but the script does not, tell Claude the exact message |
+| `HEALTH CHECK FAILED (last status: 503)`, or `/summary` says `Database schema is out of date.` | The SQL file named in the `DATABASE SCHEMA IS OUT OF DATE` log line has not been run. Run it (`docs/db-changes.md`), then deploy again |
 | `gtnh-deploy` ends with `HEALTH CHECK FAILED` | It already rolled back by itself if it could. Read `sudo journalctl -u gtnh -n 80 --no-pager`, fix the problem in the code, push, and deploy again |
 | Instance creation says "Out of host capacity" | Try again later, or another time of day. Do not switch region (home region is permanent); if it keeps failing for A1, use the E2 Micro |
 | Dashboard still shows old data | Vercel was not redeployed after setting `VITE_API_BASE`, or the game still points at the old URL |

@@ -1,10 +1,12 @@
-from flask import Blueprint, jsonify
+from flask import Blueprint, current_app, jsonify
 from sqlalchemy import func
 
+from common import error_reply
 from extensions import db
 from models import FeedStatus, InventorySnapshot, InventoryItem, DEFAULT_BASE_ID
 import crafts
 import inventory
+from schema_check import missing_schema
 
 summary_bp = Blueprint("summary", __name__)
 
@@ -15,7 +17,13 @@ def iso_or_none(value):
 
 @summary_bp.route("/summary", methods=["GET"])
 def get_summary():
-    """Everything the top of the dashboard needs in one cheap call (B4; shape from the mockup's types.ts)."""
+    """Everything the top of the dashboard needs in one cheap call (B4; shape from the mockup's types.ts).
+    Also the deploy health check, so it answers 503 while the database schema is out of date."""
+    #set at startup; looked at again only while set, so running the SQL clears it without a restart
+    if current_app.config.get("SCHEMA_OUT_OF_DATE"):
+        if missing_schema():
+            return error_reply("Database schema is out of date.", 503)
+        current_app.config["SCHEMA_OUT_OF_DATE"] = False
     feed = db.session.get(FeedStatus, DEFAULT_BASE_ID)
     current = InventorySnapshot.query.filter_by(base_id=DEFAULT_BASE_ID, is_current=True).first()
 

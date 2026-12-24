@@ -260,48 +260,80 @@ Order agreed: split app.py (done, f631be5), then the dashboard, then request/can
 
 ## 6. Login (for request and cancel)
 
-**(decided)** One shared control key, no accounts, no registration. Everything else stays public.
+**(decided)** One shared control key, no accounts, no registration. Everything else stays public. **Built 2026-12-24** (`auth.py`); not yet deployed.
 
-- `CONTROL_API_KEY`: 64 random characters, set on the server, separate from the in-game write key. **(decided)**
-- `POST /login` with the key → a signed token valid for 7 days, which the dashboard keeps and sends as `Authorization: Bearer <token>`. Changing `CONTROL_API_KEY` or the signing secret invalidates every token.
-- **Rate limit (decided):** after 5 failed attempts from one address, that address waits 60 s. Counted in server memory only, never stored (resets on restart), per address so a stranger can't lock the owner out.
+- `CONTROL_API_KEY`: 64 random characters, set on the server, separate from the in-game write key. **(decided)** Missing or shorter than 32 characters: `/login` and `/commands*` answer 503 and no command is delivered to the game, so removing the key switches control off.
+- `POST /login` `{"key"}` → `{"token", "expires_in": 604800}`. 401 wrong key, 429 `{"retry_after"}` (plus a `Retry-After` header) while locked out. The dashboard sends the token as `Authorization: Bearer <token>`. It is signed with the key itself, so changing the key invalidates every token. There is no separate signing secret and no server-side logout.
+- **Rate limit (decided):** after 5 failed attempts from one address, that address waits 60 s (also for the right key). Counted in server memory only, never stored. It is **per gunicorn worker**, so with 2 workers up to 10 guesses can get through per minute. With a 64-character key this does not matter.
+- Behind Caddy, set `TRUST_PROXY=1` so the address is the caller's, not 127.0.0.1. Never set it when the app is reachable without the proxy.
 - Stores no personal information. **(decided)**
 
-A bearer token rather than a cookie because the dashboard (Vercel) and API (Render) are on different origins, where cookies need extra cross-site settings. **(decided, follows from hosting)** CORS for `/login` and `/commands` is limited to the dashboard's origin; the public GET endpoints stay open.
+A bearer token rather than a cookie because the dashboard (Vercel) and API are on different origins, where cookies need extra cross-site settings. **(decided, follows from hosting)** CORS for `/login` and `/commands*` is limited to `CONTROL_ORIGINS` (default `https://gtnh-status-checker.vercel.app,http://localhost:5173`); the public endpoints stay open to any origin.
 
 ## 7. Commands (request and cancel)
 
-### 7.1 Lifecycle
+Server built 2026-12-24 (`commands.py`); not yet deployed.
+
+### 7.1 Lifecycle (decided 2026-12-24)
+
+SUPERSEDED 2026-12-24: the earlier `queued → sent → done | failed` lifecycle and the `status` / `result` columns.
 
 ```
-queued ──(sent in a reply)──▶ sent ──(script reports)──▶ done | failed
-   │                            │
-   └──── not picked up in 10 min ┴──▶ expired
+request:  queued → starting → running → ended
+cancel:   queued → starting → ended
+          queued → expired (10 min)     starting → rejected     running → rejected (the game found it had failed)
 ```
 
-`commands`: `id`, `base_id`, `kind` (`request` | `cancel`), `payload` (JSON), `status`, `created_at`, `sent_at`, `finished_at`, `result` (short text from the game). No user identity, no IP. **(decided)** Not exposed publicly. **(decided)**
+| State | Meaning |
+|---|---|
+| `queued` | waiting for the game to pick it up |
+| `starting` | sent to the game; AE2 is calculating or submitting |
+| `running` | craft accepted (requests only), on CPU `cpu_name` if the script could tell |
+| `ended` | finished or cancelled |
+| `rejected` | the game refused (its message), or timed out: no result for 15 min since its last report, or still `starting` 60 min after it was sent |
+| `expired` | not picked up within 10 min; never runs later |
+
+- States only move forward. A late, repeated or unknown result is acknowledged and ignored, as is any result for a command the server has never sent (`sent_at` empty): after a table reset the game may still hold an unacknowledged result under a reused id. The game is authoritative on failure: `rejected` is also accepted after `running`, and after an `ended` the server inferred from the CPU list (`reason = 'inferred'`), but not after an `ended` the script reported.
+- A timeout rejection is the server's guess, stored with `reason = 'timeout'` (not sent to the dashboard). A later `running`, `ended` or `rejected` from the game replaces it, so a finished command can become unfinished again. `starting` does not.
+- Until the game has said something about a command it was sent, `GET /commands` still shows it as `queued` (stored as `starting`).
+- A `running` request ends when the script says `ended`, or when a later post shows its CPU no longer crafting that item (compared without the NBT tag suffix, which CPU stacks lack). With no known CPU it ends when no busy CPU crafts the item, or after 24 h ("no longer tracked").
+- A timed-out command may in fact have started in-game, which its message says: check before requesting again.
+- A request only ever reported as `started, result unknown` (game restarted mid-request) that then ends from the CPU list says the result is unknown, not "finished or cancelled".
+- Timeouts are stored on posts (and the two command POSTs). `GET /commands` writes nothing: it shows an overdue command as timed out, with the same values the next post stores. Finished commands are deleted after 7 days, on a post.
+
+Tables (both new; live: the SQL file above, with row level security; tests and fresh databases: `create_all`): `commands` (`id`, `base_id`, `kind`, `client_request_id` unique, `payload` JSON, `state`, `message`, `reason`, `cpu_name`, `created_at`, `sent_at`, `updated_at`, `finished_at`) and `game_caps` (`base_id`, `version`, `ignore_missing`, `cpu_names_json`, `updated_at`). No user identity, no IP. **(decided)** Not exposed publicly. **(decided)**
 
 ### 7.2 Delivery
 
-- The server includes every `queued` or `sent`-but-unreported command in its reply to `/update-crafts`: `{"status": "Success", "commands": [{"id", "kind", "payload"}]}`.
-- The script reports results in its next post: `"command_results": [{"id", "ok", "message"}]`.
-- A command is resent until reported, like TCP. **(decided)**
+`/update-crafts` accepts two bodies:
+
+- the bare CPU list (older script): answered as before, never gets commands;
+- `{"cpus": [...], "cpu_names": [...], "client": {"version": 2, "ignore_missing": true}, "command_results": [{"id", "state", "message", "cpu_name"}]}`: the reply adds `"commands": [{"id", "kind", "payload", "created_at"}]` and `"acked": [ids]`.
+- Every delivered command has `created_at` (the script rejects one without it): the stored creation time, always as `2026-12-24T12:00:00.000000+00:00` (UTC, six decimals), the same bytes on every redelivery. The script treats it as an opaque string (see 7.3). Results come back by `id` only.
+
+- A command is resent in every reply while it is `queued` or `starting`. **(decided)** The script resends each result until its id is in `acked`.
+- If command handling fails, the craft post is still stored and the reply has no `commands` / `acked`.
+- The server must be deployed before the script: the old server refuses the new body.
+
+Dashboard endpoints (bearer token): `POST /commands/request` `{"client_request_id", "item_key", "amount", "ignore_missing"}`, `POST /commands/cancel` `{"client_request_id", "cpu_name", "item_key"}`, `GET /commands` (last 24 h plus anything unfinished, newest first, at most 50, and `game: {last_post_age_s, commands_supported, ignore_missing_supported}`). `last_post_age_s` is rounded down to whole minutes so an idle poll answers 304. A poll's ETag comes from one small SELECT, so a 304 loads no rows. Browsers may cache the CORS preflight of `/login` and `/commands*` for 600 s. Both POSTs are idempotent on `client_request_id` and answer 409 until the last post came from a script that runs commands.
 
 ### 7.3 Never running a command twice
 
 Resending means the script can receive the same command again. Running a request twice would start two crafts, so:
 
-1. The script keeps a file of command ids it has started (`/home/craft_commands.done`).
-2. Before executing, it appends the id to that file. Only then does it call `request` or `cancel`.
-3. If an id is already in the file, it doesn't execute again; it just reports the stored result (or "started, result unknown" if the game restarted mid-command).
+1. The script keeps a file of the commands it has started (`/home/craft_commands.done`), keyed on **id + `created_at`**. The id alone is not enough: a recreated or restored table numbers from 1 again, and a new command would be taken for an old, finished one.
+2. Before executing, it appends that key to the file. Only then does it call `request` or `cancel`.
+3. If the key is already in the file, it doesn't execute again; it just reports the stored result (or "started, result unknown" if the game restarted mid-command).
 
-Writing the id first means a crash can lose a command, but never run it twice. Losing one is the safe failure for this project.
+Writing the key first means a crash can lose a command, but never run it twice. Losing one is the safe failure for this project.
 
 ### 7.4 Request
 
-Payload: `{"item_key", "name", "damage", "tag", "amount"}`. The script finds the craftable by name/damage/tag, calls `request(amount)`, waits up to 10 s for `isComputing()` to clear, and reports `done` (craft started), or `failed` with the reason (`hasFailed()`, recipe not found, amount invalid).
+Payload sent to the game: `{"item_key", "name", "damage", "kind", "label", "amount", "ignore_missing"}`, all but the last two copied from the server's latest inventory (the dashboard only names the `item_key`). `label` tells NBT variants apart (the tag is not sent: it can be large and the script does not use it). The script reports `running`, `rejected` (with the game's reason) or `ended`.
 
-**(decided 2026-12-05)** No cap for now, but the server reads an optional `MAX_REQUEST_AMOUNT` setting (environment variable). Unset means no cap; set means requests above it are refused with a clear message. The owner will decide later whether to set it.
+**(decided 2026-12-24)** Standard mode by default; a per-request "ignore missing ingredients" choice, accepted only when the game reports support.
+
+**(decided 2026-12-05)** No cap for now, but the server reads an optional `MAX_REQUEST_AMOUNT` setting (environment variable). Unset means no cap (up to 2147483647); set means requests above it are refused with a clear message; set to something that is not a whole number above 0 refuses every request. The owner will decide later whether to set it.
 
 ### 7.5 Cancel
 
@@ -309,18 +341,24 @@ Payload: `{"item_key", "name", "damage", "tag", "amount"}`. The script finds the
 
 Why not by position: a CPU probe on 2026-11-29 found `getCpus()` order stable over 10 seconds, but the order had changed since 2026-11-12 (the 1 GB CPU moved from position 1 to 18, and the count went from 21 to 22). Metadata can't substitute either: only 8 of 22 CPUs are distinguishable by storage and co-processor count.
 
-Payload: `{"cpu_name", "expected_output": {"label", "name"}}`. Before cancelling, the script re-reads `getCpus()` and refuses with a reason if:
+Payload (built 2026-12-24): `{"cpu_name", "item_key", "label"}`. The server refuses up front if the latest post has no busy CPU with that name, the name is empty or shared, the CPU crafts another item, or a cancel for it is already pending. Before cancelling, the script re-reads `getCpus()` and refuses with a reason if:
 - no CPU has that name, or more than one does;
 - that CPU is not busy;
-- it is now crafting something other than `expected_output` (the craft finished and another started in between).
+- it is now crafting something other than `item_key` (the craft finished and another started in between).
 
-The craft-status payload gains `cpu_name` so the dashboard knows which CPU each craft is on (the script sends it from phase 1; the server stores it from phase 2). A busy CPU with an empty or duplicate name is shown with cancel disabled and a note to name it in-game.
+The craft-status payload gains `cpu_name` so the dashboard knows which CPU each craft is on (the script sends it from phase 1; the server stores it in `crafts.cpu_name` from 2026-12-24 and returns it from `/get-crafts` and `/api/crafts/<id>`; live column: `docs/sql/2026-12-24-craft-commands.sql`). A busy CPU with an empty or duplicate name is shown with cancel disabled and a note to name it in-game.
 
 Confirmed on 2026-11-29: `finalOutput()` returns the output (label, size, name, damage) on a busy CPU, so the "still crafting the same thing" check works. Each CPU method call takes about 0.05 s (one tick).
 
 **Efficiency fix for the craft-status script (phase 1):** it currently calls four methods on every CPU, busy or not: about 88 calls, roughly 4.4 s per cycle with 22 CPUs. The free `busy` field from `getCpus()` lets it skip idle CPUs, so only busy ones cost calls.
 
 Named CPUs also make `request(amount, nil, cpuName)` usable, so a request could target a specific CPU later. Not planned for now.
+
+### 7.6 Deploy check and rollback
+
+`/summary` (what `gtnh-deploy` polls) answers 503 while the database lacks the column or a table from the SQL file, so a deploy ahead of the SQL fails and rolls itself back.
+
+Rollback order: (1) the old script back in-game, (2) `sudo gtnh-deploy --rollback`, (3) optionally the SQL undo. After dropping and recreating `commands`, the done-file is safe because of the `created_at` key; deleting `/home/craft_commands.done` is still fine. Details: `docs/db-changes.md`.
 
 ## 8. Base identifier
 
