@@ -34,6 +34,7 @@ import { ManageContext } from './manageContext'
 import { keyOf, MAX_EXCLUDE, usePrefs } from './prefs'
 import type { ListId } from './prefs'
 import { mergeChunks, queryByKeys } from './invQuery'
+import { readShowEmpty, writeShowEmpty } from './showEmpty'
 import Watched from './Watched'
 import { CancelButton, ControlProvider, LoginControl, RequestButton, RequestsPanel } from './ControlUi'
 
@@ -998,7 +999,7 @@ function Inventory({
   const [hours, setHours] = useState<ChangeHours>(24)
   const [view, setView] = useState<'grid' | 'list'>('grid')
   const [order, setOrder] = useState<'asc' | 'desc'>('asc')
-  const [empty, setEmpty] = useState(false)
+  const [empty, setEmpty] = useState(readShowEmpty)
   const [favOnly, setFavOnly] = useState(false)
   const [showIgn, setShowIgn] = useState(false) // also list the ignored items, greyed out
   const prefs = usePrefs()
@@ -1265,6 +1266,7 @@ function Inventory({
             checked={empty}
             onChange={(e) => {
               setEmpty(e.target.checked)
+              writeShowEmpty(e.target.checked)
               setPage(1)
             }}
           />{' '}
