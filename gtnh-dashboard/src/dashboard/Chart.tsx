@@ -13,11 +13,20 @@ interface Props {
   ticks?: 'day' | '6h' // x labels at midnights (weekday), or every 6 hours (time; weekday at midnight)
   color: string
   height?: number
-  zeroBase?: boolean // start the y axis at 0 (honest for drops); totals zoom in instead
+  zeroBase?: boolean // start the y axis at 0 with round tick values (honest for drops), and print the last value at the line's end; otherwise zoom in
   step?: boolean
   fmtTick?: (n: number) => string
   fmtValue?: (n: number) => string
   label: string // accessible name
+}
+
+// Round tick values 0, s, 2s, .. up to the first one at or above max, with at most about 4 intervals
+// (s is 1, 2 or 5 times a power of ten, at least 1).
+function niceTicks(max: number): number[] {
+  const raw = Math.max(max, 4) / 4
+  const p = 10 ** Math.floor(Math.log10(raw))
+  const s = ([1, 2, 5, 10].find((m) => m * p >= raw) ?? 10) * p
+  return Array.from({ length: Math.ceil(max / s) + 1 }, (_, k) => k * s)
 }
 
 const M = { l: 48, r: 10, t: 8, b: 22 }
@@ -47,6 +56,11 @@ export default function LineChart({ points, endT, startT, ticks: tickMode = 'day
     const pad = (hi - lo) * 0.1
     lo -= pad
     hi += pad
+  }
+  let gridVals = [lo + (hi - lo) * 0.05, (lo + hi) / 2, hi - (hi - lo) * 0.05]
+  if (zeroBase) {
+    gridVals = niceTicks(Math.max(hi, 0))
+    hi = gridVals[gridVals.length - 1]
   }
   const x = (t: number) => M.l + ((t - t0) / (t1 - t0 || 1)) * (w - M.l - M.r)
   const y = (v: number) => M.t + (1 - (v - lo) / (hi - lo)) * (height - M.t - M.b)
@@ -102,7 +116,7 @@ export default function LineChart({ points, endT, startT, ticks: tickMode = 'day
         onPointerLeave={() => setHover(null)}
         style={{ touchAction: 'pan-y' }}
       >
-        {[lo + (hi - lo) * 0.05, (lo + hi) / 2, hi - (hi - lo) * 0.05].map((v, i) => (
+        {gridVals.map((v, i) => (
           <g key={i}>
             <line x1={M.l} x2={w - M.r} y1={y(v)} y2={y(v)} className="grid-line" />
             <text x={M.l - 6} y={y(v) + 4} textAnchor="end" className="axis">
@@ -119,6 +133,11 @@ export default function LineChart({ points, endT, startT, ticks: tickMode = 'day
           </g>
         ))}
         <path d={d} fill="none" stroke={color} strokeWidth={1.5} strokeLinejoin="miter" />
+        {zeroBase && (
+          <text x={x(t1) - 4} y={Math.min(height - M.b - 4, Math.max(M.t + 10, y(points[points.length - 1].v) - 6))} textAnchor="end" fill={color} fontSize={12} fontWeight={700} stroke="var(--surface)" strokeWidth={3} paintOrder="stroke">
+            {f(points[points.length - 1].v)}
+          </text>
+        )}
         {hover !== null && (
           <g>
             <line x1={x(hover)} x2={x(hover)} y1={M.t} y2={height - M.b} stroke="#fff" strokeOpacity={0.5} />
