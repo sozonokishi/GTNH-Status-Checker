@@ -511,6 +511,9 @@ local function jobStatus(method)
 end
 
 --Looks at one job and reports what changed. hasFailed goes first: a failed job also says it was canceled.
+--GTNH OpenComputers 1.12.71 (NetworkControl.scala, CraftingStatus): every world save sets the failed flag on
+--any job that is still calculating or crafting, without changing its reason from "no link". So "failed, no link"
+--is not a failure (real ones say "request failed (...)"); isCanceled/isDone read the real link and decide.
 local function checkJob(key)
     local job = jobs[key]
     local function finish(state, message, cpuName)
@@ -525,10 +528,15 @@ local function checkJob(key)
             return
         end
         local failed, reason = jobStatus(job.status.hasFailed)
-        if failed then return finish("rejected", tostring(reason) .. " - missing ingredients or no free CPU") end
+        if failed and reason ~= "no link" then
+            return finish("rejected", tostring(reason) .. " - missing ingredients or no free CPU")
+        end
         local canceled, why = jobStatus(job.status.isCanceled)
         if canceled then
-            if why == "job lost" then return finish("ended", "ended while the computer was unloaded, result unknown") end
+            --"no link" here means there is no link at all: the job was reloaded from a save and lost it
+            if why == "job lost" or why == "no link" then
+                return finish("ended", "status lost when the computer reloaded; it may still be running, check the CPU list")
+            end
             if job.running then return finish("ended", "cancelled", job.cpu_name) end
             return finish("rejected", "canceled" .. (type(why) == "string" and (": " .. why) or ""))
         end

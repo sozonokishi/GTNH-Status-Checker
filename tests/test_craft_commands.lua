@@ -101,6 +101,7 @@ local function newWorld(opts)
             --the done-file must already hold the id when request() runs
             w.doneAtRequest = w.files["/home/craft_commands.done"]
             if w.mode == "refuse" then return nil, "no controller" end
+            if w.makeStatus then return w.makeStatus(stack) end
             local started, at = false, w.clock
             local function computing()
                 if w.clock < w.computingUntil then return true end
@@ -622,6 +623,105 @@ test("out of time: later commands are not started and not reported", function()
     first()
     local file = u.files["/home/craft_commands.done"]
     assert(file:find("70@", 1, true) and not file:find("71@", 1, true) and not file:find("72@", 1, true), file)
+end)
+
+--Stand-in for CraftingStatus in GTNH OpenComputers 1.12.71 (NetworkControl.scala), including what its
+--save() and load() do to the live object.
+local function scalaJob()
+    local computing, link, failed, reason = true, nil, false, "no link"
+    local job = {}
+    job.status = {
+        isComputing=function() return computing end,
+        hasFailed=function() return failed, reason end,
+        isCanceled=function()
+            if computing then return false, "computing" end
+            if link then return link.canceled end
+            return failed, reason
+        end,
+        isDone=function()
+            if computing then return false, "computing" end
+            if link then return link.done end
+            return not failed, reason
+        end,
+    }
+    function job.setLink() computing, link = false, {canceled=false, done=false} job.link = link end
+    function job.fail(r) computing, failed, reason = false, true, "request failed (" .. r .. ")" end
+    function job.save() failed = not (link and link.done) end
+    function job.load() computing, link = false, nil end
+    return job
+end
+
+--A booted script with one request (id 80) whose status is the stand-in above; it is still calculating.
+local function scalaRequest()
+    local w, job = standard(), scalaJob()
+    w.makeStatus = function() return job.status end
+    local step = boot(w)
+    step(request(80))
+    local function start() job.setLink() w.cpus[1].output = PLATE end
+    local function neverRejected()
+        assert(not w.files["/home/craft_commands.done"]:find("\trejected", 1, true), w.files["/home/craft_commands.done"])
+    end
+    return w, job, step, start, neverRejected
+end
+
+test("world save while calculating: not rejected, then running, then ended", function()
+    local _, job, step, start, neverRejected = scalaRequest()
+    job.save()
+    assert(job.status.hasFailed() == true)
+    expect(step(), 80, "starting")
+    start()
+    assert(expect(step(), 80, "running").cpu_name == "main")
+    job.save()
+    step({acked={80}})
+    job.link.done = true
+    expect(step(), 80, "ended", "craft finished")
+    neverRejected()
+end)
+
+test("world save while running: stays running, then ended", function()
+    local _, job, step, start, neverRejected = scalaRequest()
+    start()
+    expect(step(), 80, "running")
+    step({acked={80}})
+    job.save()
+    assert(not result(step(), 80) and not result(step(), 80))
+    job.link.done = true
+    expect(step(), 80, "ended", "craft finished")
+    neverRejected()
+end)
+
+test("genuine failure: rejected with the game's text, with or without a world save first", function()
+    for _, saved in ipairs({false, true}) do
+        local _, job, step = scalaRequest()
+        if saved then job.save() end
+        job.fail("missing resources?")
+        expect(step(), 80, "rejected", "request failed (missing resources?)")
+    end
+end)
+
+test("world save while running, then cancelled in-game: ended, cancelled", function()
+    local w, job, step, start, neverRejected = scalaRequest()
+    start()
+    expect(step(), 80, "running")
+    job.save()
+    job.link.canceled = true
+    w.cpus[1].output = nil
+    expect(step(), 80, "ended", "cancelled")
+    neverRejected()
+end)
+
+test("link lost by a reload: ended, may still be running, not rejected", function()
+    for _, running in ipairs({false, true}) do
+        local _, job, step, start, neverRejected = scalaRequest()
+        if running then
+            start()
+            expect(step(), 80, "running")
+        end
+        job.save()
+        job.load()
+        expect(step(), 80, "ended", "may still be running")
+        neverRejected()
+    end
 end)
 
 for _, t in ipairs(tests) do
