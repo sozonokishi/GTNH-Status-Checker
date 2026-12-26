@@ -1,10 +1,10 @@
 // Craft requests and cancels: the header login control, the dialogs, the Cancel button and the Requests panel.
 import { useEffect, useRef, useState } from 'react'
-import type { ReactNode } from 'react'
+import type { ChangeEvent, ReactNode } from 'react'
 import { ApiError, authJson, usePollWith } from './api'
 import { ControlContext, login, logout, newId, useControl, useSession } from './control'
 import type { Control } from './control'
-import { answered, awaitingAnswer, cancelBlock, cancelPending, commandsPollMs, gameWarning, parseAmount, sending, SLOW_POLL_MS, stateText, unansweredId } from './controlLogic'
+import { answered, awaitingAnswer, cancelBlock, cancelPending, commandsPollMs, dropAmount, editAmount, editComposition, gameWarning, MAX_AMOUNT_LENGTH, normalizeAmount, parseAmount, sending, SLOW_POLL_MS, stateText, unansweredId } from './controlLogic'
 import { ago, exact } from './format'
 import { McText, plain } from './mcText'
 import { keyOf } from './prefs'
@@ -296,9 +296,33 @@ function RequestForm({ item, onClose }: { item: ItemRef; onClose: () => void }) 
   const game = commands.data?.game
   const canIgnore = game?.ignore_missing_supported === true
   const blocked = game ? !!gameWarning(game)?.blocked : false
-  const parsed = parseAmount(text)
+  const parsed = parseAmount(text, game?.max_request)
   // a retry after a lost answer returns the FIRST attempt, which may not be what the fields say now
   const differs = sent !== null && sent.amount !== parsed.amount
+  // Written to the input right here, so the caret can be placed at once. React then finds the value it expects and
+  // leaves the caret alone, also after a refused edit, where the state does not change.
+  const show = (input: HTMLInputElement, next: { text: string; caret: number }) => {
+    input.value = next.text
+    input.setSelectionRange(next.caret, next.caret)
+    setText(next.text)
+  }
+  const pasted = useRef('') // browsers don't always put pasted text on the input event
+  const draggingOwnText = useRef(false)
+  const beforeComposition = useRef(text)
+  const onAmount = (e: ChangeEvent<HTMLInputElement>) => {
+    const input = e.target
+    const { inputType, data, isComposing } = e.nativeEvent as InputEvent
+    // Rewriting the value mid-composition loses or doubles characters; it is tidied when the composition ends.
+    if (isComposing) return setText(input.value)
+    // The recorded text belongs to the paste that set it, and to nothing later. Other insertFrom* types (yank,
+    // Safari's composition) record none, so editAmount works it out from the two values.
+    let inserted = inputType?.startsWith('insertFrom') ? undefined : (data ?? undefined)
+    if (inputType === 'insertFromPaste') {
+      inserted = pasted.current || undefined
+      pasted.current = ''
+    }
+    show(input, editAmount(text, input.value, input.selectionStart ?? input.value.length, inputType, inserted))
+  }
   return (
     <form
       noValidate
@@ -318,7 +342,34 @@ function RequestForm({ item, onClose }: { item: ItemRef; onClose: () => void }) 
         <>
           <label className="field">
             {item.kind === 'fluid' ? 'Amount (mB)' : 'Amount'}
-            <input type="text" inputMode="numeric" autoComplete="off" value={text} onChange={(e) => setText(e.target.value)} aria-invalid={parsed.error !== null} data-autofocus />
+            <input
+              type="text"
+              inputMode="numeric"
+              autoComplete="off"
+              value={text}
+              maxLength={MAX_AMOUNT_LENGTH}
+              onChange={onAmount}
+              onPaste={(e) => (pasted.current = e.clipboardData.getData('text'))}
+              onDragStart={() => (draggingOwnText.current = true)}
+              onDragEnd={() => (draggingOwnText.current = false)}
+              onDrop={(e) => {
+                e.preventDefault() // or the browser inserts it where it lands
+                // part of the amount dragged within the field must not replace the whole of it
+                if (draggingOwnText.current) return
+                const input = e.currentTarget
+                const next = dropAmount(text, e.dataTransfer.getData('text'))
+                input.focus()
+                show(input, next)
+              }}
+              onCompositionStart={() => (beforeComposition.current = text)}
+              onCompositionEnd={(e) => {
+                const input = e.currentTarget
+                show(input, editComposition(beforeComposition.current, input.value, input.selectionStart ?? input.value.length))
+              }}
+              onBlur={() => setText(normalizeAmount)}
+              aria-invalid={parsed.error !== null}
+              data-autofocus
+            />
           </label>
           {canIgnore && (
             <label className="check">

@@ -206,6 +206,7 @@ export interface GameInfo {
   last_post_age_s: number | null // whole minutes, in seconds
   commands_supported: boolean
   ignore_missing_supported: boolean | null
+  max_request?: number // the largest amount a request may ask for now; older servers leave it out
 }
 export interface CommandsResponse {
   commands: Command[] // newest first

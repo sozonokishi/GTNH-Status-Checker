@@ -1,7 +1,8 @@
 // Pure rules for craft requests and cancels (no DOM, no React), tested in controlLogic.test.ts.
 import type { Command, CraftRow, GameInfo } from './types'
 
-export const MAX_AMOUNT = 2_147_483_647 // the server's ceiling; it may set a lower one and says so when refusing
+// The most a request can carry exactly (2^53-1). The server's limit, which may be lower, is game.max_request.
+export const MAX_AMOUNT = 9_007_199_254_740_991
 export const OFFLINE_AFTER_S = 3 * 60
 export const FAST_POLL_MS = 10_000
 export const SLOW_POLL_MS = 60_000
@@ -38,14 +39,119 @@ export function answered(key: string, id: string, status: number | null) {
   if (definitive && unanswered.get(key) === id) unanswered.delete(key)
 }
 
-export function parseAmount(text: string): { amount: number; error: null } | { amount: null; error: string } {
-  const t = text.trim()
+// The Amount field shows thousands separators. String work only, never Number, so long input keeps every digit.
+export function groupDigits(digits: string): string {
+  const head = digits.length % 3 || 3
+  let out = digits.slice(0, head)
+  for (let i = head; i < digits.length; i += 3) out += ',' + digits.slice(i, i + 3)
+  return out
+}
+
+const SEPARATORS = /[, _]/g
+const stripZeros = (digits: string) => digits.replace(/^0+(?=\d)/, '') // a lone "0" stays, for the "at least 1" message
+const SUFFIX_ZEROS = { k: 3, m: 6, g: 9, t: 12, p: 15 }
+const MAX_DIGITS = 20 // no edit may make the number longer, so a stray "999999G" or a huge paste can't fill the field
+export const MAX_AMOUNT_LENGTH = 32 // MAX_DIGITS, its commas, and room for a '.' or a suffix
+// Commas only as thousands separators, before any '.': "2,5" is a European decimal, not 25.
+const GROUPED = /^\d{1,3}(,\d{3})*(\.\d*)?[kmgtp]?$/i
+const commasOk = (text: string) => !text.includes(',') || GROUPED.test(text)
+
+// "2.5M" -> "2500000" (separators already removed). Null: not one number with one suffix at the end, not a whole
+// number, or too long. String work only: no rounding.
+function expandSuffix(text: string): string | null {
+  const m = /^(\d*)(?:\.(\d*))?([kmgtp])$/i.exec(text)
+  if (!m) return null
+  const [, whole, decimals = '', suffix] = m
+  const zeros = SUFFIX_ZEROS[suffix.toLowerCase() as keyof typeof SUFFIX_ZEROS]
+  const fraction = decimals.replace(/0+$/, '')
+  if (whole + decimals === '' || fraction.length > zeros) return null
+  const digits = stripZeros(whole + fraction.padEnd(zeros, '0'))
+  return digits.length > MAX_DIGITS ? null : digits
+}
+
+// What an edit put in: whatever sits before the caret that `prev` didn't already have there. '' for a deletion.
+function insertedText(prev: string, next: string, caret: number): string {
+  const end = Math.min(caret, prev.length - (next.length - caret))
+  let start = 0
+  while (start < end && prev[start] === next[start]) start += 1
+  return next.slice(start, caret)
+}
+
+// One edit of the Amount field. `prev`: the text shown before it; `next`, `caret`, `inputType`: what the browser now
+// reports; `inserted`: the typed or pasted text, where the browser tells it. Returns the text to show and the caret.
+export function editAmount(prev: string, next: string, caret: number, inputType?: string, inserted?: string): { text: string; caret: number } {
+  // A refused edit: the caret goes back to where it started from (the end of the selection, if one was replaced).
+  const refused = { text: prev, caret: Math.min(prev.length, Math.max(0, prev.length - (next.length - caret))) }
+  // Anything else is refused, not stripped: stripping the '-' of a pasted "-5" would ask for 5.
+  if (next.length > MAX_AMOUNT_LENGTH || /[^0-9, _.kmgtp]/i.test(next)) return refused
+  // Separators are added here, so a typed comma is meant as something else, and a pasted one must be a separator.
+  if (inputType === undefined || inputType.startsWith('insert')) {
+    const added = (inserted ?? insertedText(prev, next, caret)).replace(/[\s_]/g, '')
+    if (added.includes(',') && (inputType === 'insertText' || !GROUPED.test(added))) return refused
+  }
+
+  let raw = next
+  let at = caret
+  // Backspace or Delete that removed only a comma would seem to do nothing: take the digit beside it too.
+  if (prev[at] === ',' && raw === prev.slice(0, at) + prev.slice(at + 1)) {
+    if (inputType === 'deleteContentBackward') {
+      raw = raw.slice(0, at - 1) + raw.slice(at)
+      at -= 1
+    } else if (inputType === 'deleteContentForward') raw = raw.slice(0, at) + raw.slice(at + 1)
+  }
+  const compact = raw.replace(SEPARATORS, '')
+  if (/[kmgtp]/i.test(compact)) {
+    // The whole value too: replacing "2,500" with "2,5M" looks like only an "M" went in when the text isn't known.
+    const digits = commasOk(raw.replace(/[ _]/g, '')) ? expandSuffix(compact) : null
+    if (digits === null) return refused
+    const text = groupDigits(digits)
+    return { text, caret: text.length }
+  }
+  const [whole, decimals, ...more] = compact.split('.')
+  if (more.length > 0 || whole.length + (decimals?.length ?? 0) > MAX_DIGITS) return refused
+  // Leading zeros stay after a delete: removing the 5 of 5,000 to type a 6 must not lose the zeros. An insert that
+  // leaves only zeros keeps them too, as does a decimal waiting for its suffix.
+  const kept = decimals !== undefined || inputType?.startsWith('delete') || /^0*$/.test(whole) ? whole : stripZeros(whole)
+  const text = groupDigits(kept) + (decimals === undefined ? '' : '.' + decimals)
+  // the caret keeps the same number of digits (and the '.') to its left
+  let left = Math.max(0, raw.slice(0, at).replace(SEPARATORS, '').length - (whole.length - kept.length))
+  let pos = 0
+  while (left > 0) if (text[pos++] !== ',') left -= 1
+  return { text, caret: pos }
+}
+
+// Text dropped on the field replaces the whole value, wherever in it it lands: a paste over everything. Text with
+// nothing in it (a dragged file) changes nothing.
+export function dropAmount(prev: string, dropped: string) {
+  const text = dropped.trim() // the browser strips a paste's line break; here that is up to us
+  return text ? editAmount(prev, text, text.length, 'insertFromDrop', text) : { text: prev, caret: prev.length }
+}
+
+// The end of an IME composition (some phone keyboards compose even digits), as one edit of the text from before it.
+export function editComposition(before: string, value: string, caret: number) {
+  const removed = value.length < before.length && insertedText(before, value, caret) === ''
+  return editAmount(before, value, caret, removed ? 'deleteContentBackward' : 'insertCompositionText')
+}
+
+// On leaving the field: no leading zeros, grouped. Anything that isn't a whole number stays as typed, with its error.
+export function normalizeAmount(text: string): string {
+  const digits = text.replace(SEPARATORS, '')
+  return commasOk(text) && /^\d+$/.test(digits) ? groupDigits(stripZeros(digits)) : text
+}
+
+// `max`: game.max_request as it came from the server. Anything but a whole number of at least 1 falls back to MAX_AMOUNT.
+export function parseAmount(text: string, max?: number | null): { amount: number; error: null } | { amount: null; error: string } {
+  const limit = typeof max === 'number' && Number.isSafeInteger(max) && max >= 1 ? max : MAX_AMOUNT
+  const shown = text.trim()
+  const t = commasOk(shown) ? shown.replaceAll(',', '') : shown // a misplaced comma stays, and fails below
   if (t === '') return { amount: null, error: 'Enter an amount.' }
+  if (/^[0-9]*\.[0-9]*$/.test(t)) return { amount: null, error: 'Add k, M, G, T or P after a decimal (2.5M), or use a whole number.' }
   if (!/^[0-9]+$/.test(t)) return { amount: null, error: 'Digits only: a whole number of at least 1.' }
-  const n = Number(t)
+  // compared as BigInt: Number() would round 9,007,199,254,740,993 down past the check
+  const n = BigInt(t)
   if (n < 1) return { amount: null, error: 'The amount must be at least 1.' }
-  if (n > MAX_AMOUNT) return { amount: null, error: `The most that can be asked for is ${MAX_AMOUNT.toLocaleString('en-US')}.` }
-  return { amount: n, error: null }
+  if (n > BigInt(limit)) return { amount: null, error: `The most that can be asked for is ${limit.toLocaleString('en-US')}.` }
+  return { amount: Number(n), error: null }
 }
 
 // What to say before sending a command. `blocked`: the server would refuse it.
