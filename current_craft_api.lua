@@ -24,7 +24,8 @@ local MAX_SKIPS = 3            --after this many skipped uploads in a row, uploa
 --Craft requests and cancels from the dashboard
 local DONE_FILE = "/home/craft_commands.done" --commands (id@created_at) already run, so none runs twice (even after a restart)
 local COMMAND_BUDGET = 5       --seconds per loop for running new commands and waiting on their calculation
-local MAX_REQUEST = 2147483647 --largest amount one request may ask for
+local MAX_REQUEST = 9007199254740991 --2^53-1: largest amount one request may ask for; sent as client.max_request
+local INT_MAX = 2147483647     --a larger amount is checked against the CPU after the start, see amountCutShort
 --A failed request can read "not computing, not failed" for a moment (in-game probe 2026-12-24 first looked at
 --0.10 s), so wait this long before the first look, and this long again before believing it is running.
 local SETTLE_WAIT = 0.15
@@ -480,6 +481,7 @@ local function busySnapshot()
 end
 
 --The CPU that took a new job: the one that became busy since the request and is making the item. nil if unsure.
+--Also returns that CPU and the amount it shows, but only when no other candidate was unreadable.
 --Only newly busy CPUs are asked what they make. A job that had to be waited for (job.slow) asks every busy CPU
 --instead: by then a CPU that was busy may have finished and taken this job, so any second match means unsure.
 local function findCpu(job)
@@ -488,7 +490,8 @@ local function findCpu(job)
     for _, other in pairs(jobs) do
         if other ~= job and other.cpu_name then claimed[other.cpu_name] = true end
     end
-    local found
+    local found, object, size
+    local blind = false --a candidate whose output can't be read: the job could be on it instead
     for _, cpu in ipairs(cpus) do
         local name = cpu.name or ""
         local newly = (busy[name] or 0) > (job.before[name] or 0)
@@ -497,11 +500,22 @@ local function findCpu(job)
             if ok and stackKey(out) == job.base then
                 --a second match, or one that can't be told apart by name, could be where the job really is
                 if found or not newly or name == "" or named[name] ~= 1 then return nil end
-                found = name
+                found, object, size = name, cpu.cpu, out.size
+            elseif not ok or type(out) ~= "table" then
+                blind = true
             end
         end
     end
-    return found
+    if blind then return found end
+    return found, object, size
+end
+
+--True if the CPU shows that request() started far less than asked (an amount squeezed into 32 bits). The CPU
+--shows what is LEFT to craft, so "less than asked" alone is normal once machines deliver. Only amounts above
+--2^31-1 can be squeezed, and the result is then 2^31-1 or less. The 1% margin allows for early deliveries;
+--what slips through it is at most 1% short.
+local function amountCutShort(asked, shown)
+    return asked > INT_MAX and shown <= INT_MAX and shown < asked - math.floor(asked / 100)
 end
 
 local function jobStatus(method)
@@ -540,7 +554,11 @@ local function checkJob(key)
             if job.running then return finish("ended", "cancelled", job.cpu_name) end
             return finish("rejected", "canceled" .. (type(why) == "string" and (": " .. why) or ""))
         end
-        if jobStatus(job.status.isDone) then return finish("ended", job.note .. "craft finished", job.cpu_name) end
+        if jobStatus(job.status.isDone) then
+            --done before it was ever seen running: a huge amount can't have been crafted that fast
+            local doubt = (not job.running and job.amount > INT_MAX) and " (amount not checked, check the stock)" or ""
+            return finish("ended", job.note .. "craft finished" .. doubt, job.cpu_name)
+        end
         return true
     end
     local ok, err = pcall(function()
@@ -549,8 +567,18 @@ local function checkJob(key)
             os.sleep(SETTLE_WAIT)
             if not alive() then return end --a failure can show up late; look twice before saying "running"
             job.running = true
-            local found, name = pcall(findCpu, job)
+            local found, name, cpu, size = pcall(findCpu, job)
             job.cpu_name = found and name or nil
+            if found and cpu and type(size) == "number" then
+                if amountCutShort(job.amount, size) then
+                    local ok, cancelled = pcall(cpu.cancel)
+                    return finish("rejected", string.format("the game started %.0f, not the %.0f asked; %s", size,
+                        job.amount, ok and cancelled == true and "cancelled" or "NOT cancelled, cancel it in-game"),
+                        job.cpu_name)
+                end
+            elseif job.amount > INT_MAX then
+                job.note = job.note .. "amount not checked; "
+            end
             report(key, job.id, "running", job.note .. "crafting", job.cpu_name)
         end
         job.errors = 0
@@ -631,8 +659,11 @@ end
 
 local function runRequest(key, id, payload, deadline)
     local amount = payload.amount
+    --a JSON library may hand over a float: make a whole one an integer. The type is checked first, because
+    --tointeger can also accept a string. (Lua 5.2 has no tointeger; a double is exact up to the cap.)
+    if type(amount) == "number" and math.tointeger then amount = math.tointeger(amount) or amount end
     if type(amount) ~= "number" or amount ~= math.floor(amount) or amount < 1 or amount > MAX_REQUEST then
-        return report(key, id, "rejected", "amount must be a whole number from 1 to " .. MAX_REQUEST)
+        return report(key, id, "rejected", string.format("amount must be a whole number from 1 to %d", MAX_REQUEST))
     end
     if type(payload.item_key) ~= "string" then return report(key, id, "rejected", "no item_key") end
     local base, tagged = baseKey(payload.item_key)
@@ -651,7 +682,7 @@ local function runRequest(key, id, payload, deadline)
     if not ok or not status then
         return report(key, id, "rejected", "request refused: " .. tostring(ok and reason or status))
     end
-    jobs[key] = {id=id, status=status, base=base, before=before, note=note, errors=0}
+    jobs[key] = {id=id, status=status, base=base, before=before, note=note, errors=0, amount=args[1]}
     os.sleep(SETTLE_WAIT)
     while true do
         checkJob(key)
@@ -775,7 +806,8 @@ local function craftBody(cpus, names)
     local list = {}
     for _, key in ipairs(keys) do list[#list + 1] = results[key] end
     return '{"cpus":' .. cpus .. ',"cpu_names":' .. jsonList(names) ..
-        ',"client":{"version":2,"ignore_missing":' .. tostring(ignoreMissing) .. '}' ..
+        ',"client":{"version":2,"ignore_missing":' .. tostring(ignoreMissing) ..
+        ',"max_request":' .. string.format("%d", MAX_REQUEST) .. '}' .. --%d: never rounded or in exponent form
         ',"command_results":' .. jsonList(list) .. '}'
 end
 

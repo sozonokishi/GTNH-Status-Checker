@@ -192,5 +192,7 @@ class GameCaps(db.Model):
     base_id = db.Column(db.Integer, primary_key=True, autoincrement=False)
     version = db.Column(db.Integer)
     ignore_missing = db.Column(db.Boolean)                      #NULL: not reported
-    cpu_names_json = db.Column(db.Text)                         #every CPU's name, idle ones too, to spot duplicates
+    #every CPU's name, idle ones too, to spot duplicates; when the script reports max_request, the list starts with
+    #{"max_request": n} (commands.save_caps)
+    cpu_names_json = db.Column(db.Text)
     updated_at = db.Column(db.DateTime, nullable=False)

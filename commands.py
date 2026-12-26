@@ -40,6 +40,10 @@ LIST_MAX = 50
 SCRIPT_VERSION = 2                     #first in-game script that understands commands
 MAX_MESSAGE_LEN = 500
 MAX_CPU_NAMES = 500
+MAX_REQUEST = 2**53 - 1                #largest request: still exact as a JSON number in the browser and in Lua
+OLD_SCRIPT_MAX_REQUEST = MAX_INT32     #a script that doesn't report client.max_request refuses anything above this
+#how save_caps writes the reported max_request: the first element of game_caps.cpu_names_json
+STORED_MAX_REQUEST = re.compile(r'\[\{"max_request": ([0-9]{1,16})\}')
 FINAL_STATES = ("ended", "rejected", "expired")
 STATES = ("queued", "starting", "running") + FINAL_STATES
 TIMEOUT = "timeout"                    #Command.reason of a rejection the game never sent
@@ -189,6 +193,11 @@ def save_caps(envelope, now):
         names = [n for n in names if isinstance(n, str) and len(n) <= MAX_NAME_LEN][:MAX_CPU_NAMES]
     else:
         names = None
+    #no column of its own (that would need an ALTER on the live table): a first element of the names list. A dict never
+    #equals a CPU name, so whatever counts names in the list, older code included, is unaffected.
+    max_request = client.get("max_request")
+    if type(max_request) is int and max_request >= 1: #type(): not a bool, not a float
+        names = [{"max_request": min(max_request, MAX_REQUEST)}] + (names or [])
     caps = db.session.get(GameCaps, DEFAULT_BASE_ID)
     if caps is None:
         caps = GameCaps(base_id=DEFAULT_BASE_ID)
@@ -262,6 +271,22 @@ def runs_commands(version, caps_updated_at, last_post_at):
     """Whether the LAST accepted post came from a script that runs commands."""
     return bool((version or 0) >= SCRIPT_VERSION and caps_updated_at is not None
                 and last_post_at is not None and caps_updated_at >= last_post_at)
+
+
+def script_max_request(cpu_names_json):
+    """The script's max_request, from the stored names (or just their beginning)."""
+    found = STORED_MAX_REQUEST.match(cpu_names_json or "")
+    return int(found.group(1)) if found else OLD_SCRIPT_MAX_REQUEST
+
+
+def env_max_request():
+    """The server's own limit: MAX_REQUEST_AMOUNT if set, never above MAX_REQUEST. None: set but unreadable."""
+    cap_setting = (current_app.config.get("MAX_REQUEST_AMOUNT") or "").strip()
+    if not cap_setting:
+        return MAX_REQUEST
+    if not re.fullmatch(r"[0-9]+", cap_setting) or int(cap_setting) < 1:
+        return None
+    return min(int(cap_setting), MAX_REQUEST)
 
 
 def game_state(now):
@@ -340,19 +365,18 @@ def request_craft():
     if item_key is None:
         return error_reply("'item_key' must be a non-empty string.", 400)
 
-    cap_setting = (current_app.config.get("MAX_REQUEST_AMOUNT") or "").strip()
-    limit = MAX_INT32
-    if cap_setting:
-        #set but unreadable: refuse, rather than silently running without the cap the owner asked for
-        if not re.fullmatch(r"[0-9]+", cap_setting) or int(cap_setting) < 1:
-            current_app.logger.error("MAX_REQUEST_AMOUNT is set but is not a whole number above 0; refusing requests")
-            return error_reply("MAX_REQUEST_AMOUNT on the server is not a valid number.", 503)
-        limit = min(int(cap_setting), MAX_INT32)
+    server_limit = env_max_request()
+    if server_limit is None: #refuse, rather than silently running without the cap the owner asked for
+        current_app.logger.error("MAX_REQUEST_AMOUNT is set but is not a whole number above 0; refusing requests")
+        return error_reply("MAX_REQUEST_AMOUNT on the server is not a valid number.", 503)
+    script_limit = script_max_request(caps.cpu_names_json)
     amount = to_int(body.get("amount"))
     if amount is None or amount < 1:
         return error_reply("'amount' must be a whole number of at least 1.", 400)
-    if amount > limit:
-        return error_reply(f"'amount' is above the limit of {limit}.", 400)
+    if script_limit < server_limit and amount > script_limit:
+        return error_reply(f"The in-game script accepts up to {script_limit:,}. Update it in-game to request more.", 400)
+    if amount > server_limit:
+        return error_reply(f"'amount' is above the limit of {server_limit:,}.", 400)
 
     ignore_missing = body.get("ignore_missing", False)
     if not isinstance(ignore_missing, bool):
@@ -440,15 +464,21 @@ def list_fingerprint(now):
         func.count(Command.id), func.max(Command.updated_at), func.max(Command.id),
         func.sum(Command.id * state_code), func.sum(case((overdue(now), Command.id), else_=0)),
         of_feed(FeedStatus.last_craft_post_at), of_caps(GameCaps.version), of_caps(GameCaps.updated_at),
-        of_caps(GameCaps.ignore_missing)).where(listed(now))).one()
-    last_post_at, version, caps_updated_at, ignore_missing = row[5:]
+        of_caps(GameCaps.ignore_missing),
+        of_caps(func.substr(GameCaps.cpu_names_json, 1, 40)) #just the max_request element, not every CPU name
+        ).where(listed(now))).one()
+    last_post_at, version, caps_updated_at, ignore_missing, names_start = row[5:]
     supported = runs_commands(version, caps_updated_at, last_post_at)
     age = None
     if last_post_at is not None:
         #whole minutes (0, 60, 120...): an exact age would change the body, and so the ETag, on every poll
         age = max(0, int((now - last_post_at).total_seconds()) // 60 * 60)
     game = {"last_post_age_s": age, "commands_supported": supported,
-            "ignore_missing_supported": ignore_missing if supported else None}
+            "ignore_missing_supported": ignore_missing if supported else None,
+            #what POST /commands/request accepts right now. An unreadable MAX_REQUEST_AMOUNT refuses every request with
+            #its own message (503), so it is left out of this number.
+            "max_request": min(env_max_request() or MAX_REQUEST,
+                               script_max_request(names_start) if supported else OLD_SCRIPT_MAX_REQUEST)}
     return game, tuple(row[:5])
 
 

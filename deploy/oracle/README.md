@@ -242,7 +242,7 @@ UPDATE_API_KEY=<paste the key>
 | `CONTROL_API_KEY` | Password for craft request / cancel in the dashboard. A secret: 64 random characters, **not** the same as `UPDATE_API_KEY`. Unset or under 32 characters: request and cancel are switched off |
 | `TRUST_PROXY` | Set to `1` here: Caddy is in front, and without it the login lockout counts everyone as one address. Leave it unset when the app is not behind your own proxy |
 | `CONTROL_ORIGINS` | Comma-separated web origins allowed to log in and send commands. Default: the Vercel dashboard and `http://localhost:5173` |
-| `MAX_REQUEST_AMOUNT` | Largest amount one request may ask for. Unset: no cap |
+| `MAX_REQUEST_AMOUNT` | Largest amount one request may ask for. Unset (2026-12-25): no cap of your own; the limit is then 9,007,199,254,740,991 (2^53-1) with an in-game script that reports it, and 2,147,483,647 with an older script |
 
 To make a key without it landing in your shell history, run `python3 -c "import secrets; print(secrets.token_urlsafe(48))"`, paste the output into the file in nano and into your password manager, then `clear`.
 
@@ -559,6 +559,30 @@ The script keeps a short history of the commits that ran successfully (`/var/lib
 instead of returning to the bad commit. A specific commit: `sudo gtnh-deploy <commit-hash>`.
 A later plain `sudo gtnh-deploy` goes to the newest `main` again, so fix or revert the bad commit on GitHub too.
 Rollback only changes code. If a deploy also changed the database structure, that is a separate step (see `docs/db-changes.md`).
+
+### Rolling out large craft amounts (2026-12-25)
+
+No database change and no new setting. Do the steps in this order.
+
+**Pushing `main` also redeploys the Vercel dashboard**, so keep the dashboard change in its own commit and push it last (step 4).
+
+**Optional guard, until the probe passes:** add `MAX_REQUEST_AMOUNT=2147483647` to `/etc/gtnh/gtnh.env`, then `sudo systemctl restart gtnh`. It holds requests at the old limit whatever the script reports. If the setting was already there, note its old value first.
+
+1. **Server.** Push the server commit, then on the server `sudo gtnh-deploy`. With the old script still in-game the limit stays 2,147,483,647. `gtnh-deploy` runs only `tests/test_inventory.py`, so run `tests/test_commands.py` on your PC before pushing (`docs/testing.md`).
+2. **Probe, in-game:** `probe/probe_large.lua` (usage and warnings are at the top of the file). **It can start a real craft.** It passes when:
+   - both `json decode` lines show `9007199254740991` and `1000000000000000` exactly, and
+   - `finalOutput` shows the amount you asked for. A recipe that makes several per craft rounds up to a whole batch, so pick one that makes 1.
+
+   "missing resources" proves nothing: choose another item. If it does not pass, stop here and keep the old script.
+3. **Script.** Put the new `current_craft_api.lua` in-game and restart it. Then remove the guard line (or restore its old value) and `sudo systemctl restart gtnh`. After the next craft post (about a minute) the higher limit applies.
+4. **Dashboard.** Push the dashboard commit.
+
+**Rolling back**, each part on its own:
+
+- **Dashboard:** in Vercel, promote the previous deployment (or revert the commit and push). The old page stops at 2,147,483,647 by itself.
+- **Script:** put the old script back and restart it. From its next post the server is back to 2,147,483,647. A larger request still waiting is refused by the old script ("amount must be..."); nothing wrong is crafted.
+- **Server:** `sudo gtnh-deploy --rollback`. The old server limits requests to 2,147,483,647 and reads the stored CPU names correctly (the `{"max_request": N}` element never matches a name, and the next post removes it). The new script and the new dashboard both work with it; the dashboard can then accept a larger number, which the server refuses with a message.
+- **Guard only:** to stop large requests without rolling anything back, set `MAX_REQUEST_AMOUNT=2147483647` and restart.
 For the craft request / cancel release: put the old script back in-game **first**, then roll back the server, and only then (optionally) undo the SQL.
 
 **Trial-install the recommended package versions** (only when you decide to adopt `requirements.recommended.txt`; nothing in `requirements.txt` changes yet). These versions were never run on the dev PC

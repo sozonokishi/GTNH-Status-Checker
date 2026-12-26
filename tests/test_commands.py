@@ -110,11 +110,18 @@ def cpu(name, out_name=None, damage=0, size=10, busy=True, label=None):
     return {"cpu_name": name, "isBusy": busy, "finalOutput": output, "activeItems": [], "pendingItems": []}
 
 
-def post(cpus=(), results=None, names=None, version=2, ignore=True, raw=None):
+NEW_MAX = 2**53 - 1
+OLD_MAX = 2**31 - 1
+UNSET = object() #an older script: no max_request in the client block
+
+
+def post(cpus=(), results=None, names=None, version=2, ignore=True, raw=None, max_request=UNSET):
     """A new-form craft post, one minute after the last one."""
     tick()
     body = {"cpus": list(cpus), "cpu_names": [c["cpu_name"] for c in cpus] if names is None else names,
             "client": {"version": version, "ignore_missing": ignore}, "command_results": results or []}
+    if max_request is not UNSET:
+        body["client"]["max_request"] = max_request
     r = client.post("/update-crafts", json=body if raw is None else raw, headers=GAME)
     assert r.status_code == 200, (r.status_code, r.get_json())
     return r.get_json()
@@ -294,7 +301,7 @@ check("CORS public POST preflight unchanged", r.headers.get("Access-Control-Allo
 # ------------------------------------------------------------ empty tables and support detection
 wipe()
 j = listing()
-check("EMPTY list: no commands, game unknown", j == {"commands": [], "game": {"last_post_age_s": None, "commands_supported": False, "ignore_missing_supported": None}}, j)
+check("EMPTY list: no commands, game unknown", j == {"commands": [], "game": {"last_post_age_s": None, "commands_supported": False, "ignore_missing_supported": None, "max_request": 2**31 - 1}}, j)
 check("EMPTY request before the game ever reported -> 409", request_craft().status_code == 409 and cancel("A").status_code == 409 and rows() == 0)
 upload(ITEMS)
 old_post([cpu("A", "ae2:thing")])
@@ -303,7 +310,8 @@ post(version=1)
 check("version 1 is not command support", listing()["game"]["commands_supported"] is False and request_craft().status_code == 409)
 post()
 check("new script: supported, age 0, ignore_missing reported",
-      listing()["game"] == {"last_post_age_s": 0, "commands_supported": True, "ignore_missing_supported": True})
+      listing()["game"] == {"last_post_age_s": 0, "commands_supported": True, "ignore_missing_supported": True,
+                            "max_request": 2**31 - 1})
 tick(59)
 check("age is whole minutes: 59 s reads 0", listing()["game"]["last_post_age_s"] == 0)
 tick(66)
@@ -359,6 +367,103 @@ app.config["MAX_REQUEST_AMOUNT"] = "  "
 check("CAP blank means no cap", request_craft(amount=1000000).status_code == 200)
 app.config["MAX_REQUEST_AMOUNT"] = None
 
+
+# ------------------------------------------------------------ large amounts (client.max_request)
+def refused(amount):
+    r = request_craft(amount=amount)
+    return (r.status_code, r.get_json().get("message"))
+
+
+def game_max():
+    return listing()["game"]["max_request"]
+
+
+UPDATE_MSG = "The in-game script accepts up to 2,147,483,647. Update it in-game to request more."
+fresh()
+check("MAX old script: 2^31 and 2^53 refused with the update message",
+      refused(2**31) == (400, UPDATE_MSG) and refused(2**53) == (400, UPDATE_MSG), refused(2**31))
+check("MAX old script: GET says 2^31-1", game_max() == OLD_MAX, game_max())
+
+post(max_request=NEW_MAX)
+check("MAX reported: GET says 2^53-1", game_max() == NEW_MAX and type(game_max()) is int, game_max())
+r = request_craft(amount=NEW_MAX)
+big = r.get_json()["command"]
+check("MAX reported: 2^53-1 accepted and stored exactly", r.status_code == 200 and big["amount"] == NEW_MAX
+      and command(big["id"])["amount"] == NEW_MAX, r.get_json())
+check("MAX reported: 2^53 refused", refused(2**53) == (400, "'amount' is above the limit of 9,007,199,254,740,991."), refused(2**53))
+check("MAX reported: 2^70 and float 2^53 refused", refused(2**70)[0] == 400 and refused(float(2**53))[0] == 400)
+check("MAX reported: booleans, fractions, strings still refused",
+      [refused(a)[0] for a in (True, 1e14 + 0.5, str(10**14))] == [400, 400, 400])
+d = post(max_request=NEW_MAX)["commands"]
+check("MAX the game is sent the exact integer", d[0]["payload"]["amount"] == NEW_MAX and type(d[0]["payload"]["amount"]) is int, d)
+check("MAX GET returns the exact integer", listing()["commands"][0]["amount"] == NEW_MAX)
+
+#no names at all, and names that could be mistaken for the stored element
+for label, names in (("null", None), ("lookalike strings", ['{"max_request": 5}', '[{"max_request": 5}'])):
+    post(names=names, max_request=10**15, raw={"cpus": [], "cpu_names": names, "command_results": [],
+                                                "client": {"version": 2, "ignore_missing": True, "max_request": 10**15}})
+    check(f"MAX cpu_names {label}: the reported value is used", game_max() == 10**15, game_max())
+post(names=['{"max_request": 5}'])
+check("MAX a CPU name can't set the limit", game_max() == OLD_MAX, game_max())
+
+for label, bad in (("float", 9.007199254741e15), ("whole float", 1e14), ("string", "9007199254740991"), ("bool", True),
+                   ("zero", 0), ("negative", -5), ("null", None), ("list", [NEW_MAX]), ("object", {"a": 1})):
+    post(max_request=NEW_MAX)
+    post(max_request=bad)
+    check(f"MAX reported {label}: treated as absent", game_max() == OLD_MAX and refused(2**31) == (400, UPDATE_MSG), game_max())
+
+post(max_request=10**30)
+check("MAX an absurdly large report is held to 2^53-1", game_max() == NEW_MAX and refused(2**53)[0] == 400, game_max())
+post(max_request=100)
+check("MAX a small report is honoured", game_max() == 100 and request_craft(amount=100).status_code == 200
+      and refused(101) == (400, "The in-game script accepts up to 100. Update it in-game to request more."), refused(101))
+
+app.config["MAX_REQUEST_AMOUNT"] = "5000000000"
+post(max_request=NEW_MAX)
+check("MAX env below the script: env is the limit and the message", game_max() == 5000000000
+      and request_craft(amount=5000000000).status_code == 200
+      and refused(5000000001) == (400, "'amount' is above the limit of 5,000,000,000."), refused(5000000001))
+post()
+check("MAX old script below the env: script is the limit", game_max() == OLD_MAX and refused(2**31) == (400, UPDATE_MSG))
+app.config["MAX_REQUEST_AMOUNT"] = "100"
+check("MAX env below the old script: env is the limit", game_max() == 100
+      and refused(101) == (400, "'amount' is above the limit of 100."), refused(101))
+app.config["MAX_REQUEST_AMOUNT"] = str(2**70)
+post(max_request=NEW_MAX)
+check("MAX env above 2^53-1 changes nothing", game_max() == NEW_MAX and refused(2**53)[0] == 400, game_max())
+app.config["MAX_REQUEST_AMOUNT"] = "abc"
+check("MAX unreadable env: POST 503, GET still answers an int", refused(1)[0] == 503 and game_max() == NEW_MAX, game_max())
+app.config["MAX_REQUEST_AMOUNT"] = None
+
+
+def poll_max(etag):
+    return client.get("/commands", headers={**AUTH, "If-None-Match": etag})
+
+
+post(max_request=NEW_MAX)
+tag = client.get("/commands", headers=AUTH).headers["ETag"]
+post(max_request=NEW_MAX)
+check("MAX ETag: same max_request stays 304", poll_max(tag).status_code == 304)
+post(max_request=10**15)
+r = poll_max(tag)
+check("MAX ETag: a new max_request gives 200 and a new tag", r.status_code == 200 and r.headers["ETag"] != tag
+      and r.get_json()["game"]["max_request"] == 10**15, r.status_code)
+tag = r.headers["ETag"]
+app.config["MAX_REQUEST_AMOUNT"] = "100"
+check("MAX ETag: a new env cap gives 200", poll_max(tag).status_code == 200)
+app.config["MAX_REQUEST_AMOUNT"] = None
+old_post()
+check("MAX bare-list script after a new one: back to 2^31-1", game_max() == OLD_MAX, game_max())
+
+#cancel still counts CPU names in the list that carries max_request
+fresh()
+post([cpu("A", "ae2:thing"), cpu("A", None, busy=False)], max_request=NEW_MAX)
+r = cancel("A")
+check("MAX cancel: a duplicated CPU name is still refused", r.status_code == 409, r.get_json())
+post([cpu("A", "ae2:thing")], max_request=NEW_MAX)
+check("MAX cancel: a unique CPU name still works", cancel("A").status_code == 200)
+
+fresh()
 check("IGNORE_MISSING accepted when the game supports it", request_craft(ignore_missing=True).get_json()["command"]["ignore_missing"] is True)
 post(ignore=False)
 check("IGNORE_MISSING refused when it doesn't", request_craft(ignore_missing=True).status_code == 400

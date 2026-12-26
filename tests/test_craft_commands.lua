@@ -78,7 +78,8 @@ local function newWorld(opts)
                 w.reads = w.reads + 1
                 if cpu.noMonitor then return nil, "No crafting monitor" end
                 if not cpu.output then return nil, "Nothing is crafted" end
-                return {name=cpu.output.name, damage=cpu.output.damage, label=cpu.output.label, size=1}
+                return {name=cpu.output.name, damage=cpu.output.damage, label=cpu.output.label,
+                    size=cpu.size or w.asked or 1}
             end,
             cancel=function()
                 w.cancels = w.cancels + 1
@@ -98,6 +99,7 @@ local function newWorld(opts)
         local craftable = {getStack=function() return stack end}
         craftable.request = callable(w.doc, function(...)
             w.requests[#w.requests + 1] = table.pack(...)
+            w.asked = ...
             --the done-file must already hold the id when request() runs
             w.doneAtRequest = w.files["/home/craft_commands.done"]
             if w.mode == "refuse" then return nil, "no controller" end
@@ -166,7 +168,7 @@ local function boot(w)
     local modules = {
         component={me_interface=w.me},
         computer={uptime=function() w.clock = w.clock + 0.01 return w.clock end},
-        json=json, os=fakeOs,
+        json=w.json or json, os=fakeOs,
         internet={request=function(url, body)
             local reply = {status="Success", snapshot_id="s"}
             if url:find("update-crafts", 1, true) then
@@ -471,7 +473,7 @@ test("request validation and lookup", function()
         step(request(id, extra))
         return step()
     end
-    for i, amount in ipairs({0, -1, 1.5, 3000000000, "5"}) do expect(run(20 + i, {amount=amount}), 20 + i, "rejected", "amount") end
+    for i, amount in ipairs({0, -1, 1.5, 9007199254740992, "5"}) do expect(run(20 + i, {amount=amount}), 20 + i, "rejected", "amount") end
     expect(run(30, {item_key="mod:nothing:0"}), 30, "rejected", "no crafting recipe")
     expect(run(31, {item_key="mod:wand:0:0123456789ab", label="Wand B"}), 31, "rejected", "several")
     expect(run(32, {item_key="fluid:water", label="Water"}), 32, "rejected", "fluid requests not supported yet")
@@ -479,6 +481,87 @@ test("request validation and lookup", function()
     run(33, {item_key="mod:wand:0:0123456789ab", label="Wand A"})
     run(34, {item_key="fluid:molten.iron", label="Molten Iron", amount=1000})
     assert(#w.requests == 2 and w.requests[2][1] == 1000)
+end)
+
+local CAP = 9007199254740991
+
+test("client block: max_request is written as an exact integer", function()
+    local post = boot(standard())()
+    assert(post.raw:find('"max_request":9007199254740991}', 1, true), post.raw)
+    assert(post.client.max_request == CAP and post.client.version == 2)
+end)
+
+test("large amounts reach request() as exact integers, up to the cap", function()
+    for _, float in ipairs({false, true}) do --a decoder that gives integers, and one that gives floats
+        local w = standard()
+        if float then
+            w.json = {encode=json.encode, decode=function(s)
+                local reply = json.decode(s)
+                for _, c in ipairs(reply.commands or {}) do c.payload.amount = c.payload.amount + 0.0 end
+                return reply
+            end}
+        end
+        local step = boot(w)
+        for i, amount in ipairs({2147483653, 100000000000001, CAP}) do
+            step(request(60 + i, {amount=amount}))
+            local sent = w.requests[i][1]
+            assert(math.type(sent) == "integer" and sent == amount, tostring(sent))
+            w.cpus[1].output = nil --free the CPU for the next one
+        end
+        --over the cap: written into the reply by hand, since tostring() would round a float
+        for i, over in ipairs({CAP + 1, CAP + 2}) do
+            step(request(70 + i, {amount=over}))
+            expect(step(), 70 + i, "rejected", "from 1 to 9007199254740991")
+        end
+        assert(#w.requests == 3)
+    end
+end)
+
+--one large request on a fresh world; `shown` is what the CPU says it is crafting
+local function large(amount, shown, prepare)
+    local w = standard()
+    w.cpus[1].size = shown
+    if prepare then prepare(w) end
+    local step = boot(w)
+    step(request(80, {amount=amount}))
+    w.commandReads = w.reads --the next loop reads every busy CPU for the post
+    return w, step()
+end
+
+test("large amount cut short by the game: cancelled and rejected, never running", function()
+    for _, case in ipairs({{4294967301, 2147483647}, {4294967301, 5}, {CAP, 2147483647}, {3000000000, -1294967296}}) do
+        local w, post = large(case[1], case[2])
+        local r = expect(post, 80, "rejected", string.format("the game started %.0f, not the %.0f asked; cancelled",
+            case[2], case[1]))
+        assert(r.cpu_name == "main" and w.cancels == 1 and w.cpus[1].output == nil and w.commandReads == 1)
+        assert(w.files["/home/craft_commands.done"]:find("\trejected\t", 1, true))
+    end
+    local w, post = large(4294967301, 5, function(w) w.cpus[1].object.cancel = function() return false end end)
+    expect(post, 80, "rejected", "NOT cancelled")
+end)
+
+test("large amount: batch round-up, early deliveries and small requests are left alone", function()
+    for _, case in ipairs({{3000000000, 3000000352}, {3000000000, 2999000000}, {4294967301, 2147483648},
+            {2147483653, 2147483000}, {100000, 100352}, {100000, 5}}) do
+        local w, post = large(case[1], case[2])
+        local r = expect(post, 80, "running")
+        assert(w.cancels == 0 and w.commandReads == 1 and not r.message:find("not checked", 1, true), r.message)
+    end
+end)
+
+test("large amount: an unreadable CPU means no cancel, and says so", function()
+    local w, post = large(4294967301, 5, function(w) w.cpus[1].noMonitor = true end)
+    expect(post, 80, "running", "amount not checked")
+    assert(w.cancels == 0)
+    --ours has no monitor while something else starts a small craft of the same item: that one is not touched
+    w, post = large(4294967301, nil, function(w)
+        w.cpus[1].noMonitor = true
+        local other = w.addCpu("maintainer")
+        other.size = 64
+        w.onStart = function(stack) other.output = stack end
+    end)
+    expect(post, 80, "running", "amount not checked")
+    assert(w.cancels == 0)
 end)
 
 test("cancel: every check, then ended", function()

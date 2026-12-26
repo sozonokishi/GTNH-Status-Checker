@@ -303,19 +303,25 @@ cancel:   queued → starting → ended
 
 Tables (both new; live: the SQL file above, with row level security; tests and fresh databases: `create_all`): `commands` (`id`, `base_id`, `kind`, `client_request_id` unique, `payload` JSON, `state`, `message`, `reason`, `cpu_name`, `created_at`, `sent_at`, `updated_at`, `finished_at`) and `game_caps` (`base_id`, `version`, `ignore_missing`, `cpu_names_json`, `updated_at`). No user identity, no IP. **(decided)** Not exposed publicly. **(decided)**
 
+**(2026-12-25) `game_caps.cpu_names_json` may start with a `{"max_request": N}` element**, ahead of the CPU names: `[{"max_request": 9007199254740991}, "CPU-1", ...]`. It is there when the last post's `client.max_request` was a whole number of at least 1 (held to 2^53-1).
+
+- Why: `game_caps` is already a live table, so a column of its own needs a hand-run `ALTER` and a backup. This needed neither.
+- Rule: anything reading the list for CPU names must skip entries that are not strings.
+- Planned: a real column, which replaces this element.
+
 ### 7.2 Delivery
 
 `/update-crafts` accepts two bodies:
 
 - the bare CPU list (older script): answered as before, never gets commands;
-- `{"cpus": [...], "cpu_names": [...], "client": {"version": 2, "ignore_missing": true}, "command_results": [{"id", "state", "message", "cpu_name"}]}`: the reply adds `"commands": [{"id", "kind", "payload", "created_at"}]` and `"acked": [ids]`.
+- `{"cpus": [...], "cpu_names": [...], "client": {"version": 2, "ignore_missing": true, "max_request": 9007199254740991}, "command_results": [{"id", "state", "message", "cpu_name"}]}`: the reply adds `"commands": [{"id", "kind", "payload", "created_at"}]` and `"acked": [ids]`.
 - Every delivered command has `created_at` (the script rejects one without it): the stored creation time, always as `2026-12-24T12:00:00.000000+00:00` (UTC, six decimals), the same bytes on every redelivery. The script treats it as an opaque string (see 7.3). Results come back by `id` only.
 
 - A command is resent in every reply while it is `queued` or `starting`. **(decided)** The script resends each result until its id is in `acked`.
 - If command handling fails, the craft post is still stored and the reply has no `commands` / `acked`.
 - The server must be deployed before the script: the old server refuses the new body.
 
-Dashboard endpoints (bearer token): `POST /commands/request` `{"client_request_id", "item_key", "amount", "ignore_missing"}`, `POST /commands/cancel` `{"client_request_id", "cpu_name", "item_key"}`, `GET /commands` (last 24 h plus anything unfinished, newest first, at most 50, and `game: {last_post_age_s, commands_supported, ignore_missing_supported}`). `last_post_age_s` is rounded down to whole minutes so an idle poll answers 304. A poll's ETag comes from one small SELECT, so a 304 loads no rows. Browsers may cache the CORS preflight of `/login` and `/commands*` for 600 s. Both POSTs are idempotent on `client_request_id` and answer 409 until the last post came from a script that runs commands.
+Dashboard endpoints (bearer token): `POST /commands/request` `{"client_request_id", "item_key", "amount", "ignore_missing"}`, `POST /commands/cancel` `{"client_request_id", "cpu_name", "item_key"}`, `GET /commands` (last 24 h plus anything unfinished, newest first, at most 50, and `game: {last_post_age_s, commands_supported, ignore_missing_supported, max_request}`; `max_request` is the limit in 7.4, added 2026-12-25). `last_post_age_s` is rounded down to whole minutes so an idle poll answers 304. A poll's ETag comes from one small SELECT, so a 304 loads no rows. Browsers may cache the CORS preflight of `/login` and `/commands*` for 600 s. Both POSTs are idempotent on `client_request_id` and answer 409 until the last post came from a script that runs commands.
 
 ### 7.3 Never running a command twice
 
@@ -333,7 +339,13 @@ Payload sent to the game: `{"item_key", "name", "damage", "kind", "label", "amou
 
 **(decided 2026-12-24)** Standard mode by default; a per-request "ignore missing ingredients" choice, accepted only when the game reports support.
 
-**(decided 2026-12-05)** No cap for now, but the server reads an optional `MAX_REQUEST_AMOUNT` setting (environment variable). Unset means no cap (up to 2147483647); set means requests above it are refused with a clear message; set to something that is not a whole number above 0 refuses every request. The owner will decide later whether to set it.
+**(decided 2026-12-05, limit updated 2026-12-25)** The most one request may ask for is the lowest of:
+
+- `MAX_REQUEST_AMOUNT`, an optional server setting (environment variable);
+- 2^53-1 = 9,007,199,254,740,991, the largest whole number that stays exact as a JSON number in the browser and in Lua;
+- the script's `client.max_request`, or 2^31-1 = 2,147,483,647 when the last post had none (older script).
+
+Requests above it are refused with a clear message, which says to update the script when the script is what blocks them. `MAX_REQUEST_AMOUNT` set to something that is not a whole number above 0 refuses every request. `amount` stays a plain JSON integer. No database column holds it: it is inside `commands.payload` (text).
 
 ### 7.5 Cancel
 
