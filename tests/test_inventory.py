@@ -2034,7 +2034,11 @@ with appmod.app.app_context():
                     _bad_s.append((_m, _label, _many))
     check("EG5 sizes_as_of new == old (7 moments x 4 known sets x 4 thresholds, grouped pass included)", not _bad_s, _bad_s[:3])
     _stm = len(_STMTS)
-    _g = inventory.sizes_as_of(_t0 + td(hours=24), _all_known[:30], many=0)
+    #only rows that changed after the moment need a history query, and _all_known has no fixed order
+    _sample = [r for r in _all_known if r.at > _t0 + td(hours=24)][:30]
+    check("EG5 the grouped pass sample has rows changed after the moment (else the next check proves nothing)", _sample,
+          (len(_all_known), "known rows, none changed"))
+    _g = inventory.sizes_as_of(_t0 + td(hours=24), _sample, many=0)
     _grp = [s for s in _STMTS[_stm:] if "inventory_history" in s]
     check("EG5 the grouped pass filters to the wanted keys in SQL", _g and _grp and all("item_key IN" in s for s in _grp), _grp[:1])
     _wanted = [r.item_key for r in _all_known] + [f"nokey:{n}" for n in range(600)]
