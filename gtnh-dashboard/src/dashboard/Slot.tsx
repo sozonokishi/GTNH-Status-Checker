@@ -10,7 +10,8 @@ export function ItemIcon({ itemKey, label }: { itemKey: string; label: string })
   const url = iconUrl(itemKey, label)
   // remembers which URL failed, so a reused Slot showing another item tries again
   const [brokenUrl, setBrokenUrl] = useState<string>()
-  if (url && url !== brokenUrl) return <img className="icon" src={url} alt="" draggable={false} loading="lazy" onError={() => setBrokenUrl(url)} />
+  // key={url}: a reused <img> keeps painting the previous item's picture until the new src has loaded
+  if (url && url !== brokenUrl) return <img key={url} className="icon" src={url} alt="" draggable={false} loading="lazy" onError={() => setBrokenUrl(url)} />
   const p = placeholder(itemKey, label)
   return (
     <span className="icon ph" style={{ background: p.bg, color: p.fg }} aria-hidden>

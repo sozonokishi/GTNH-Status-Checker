@@ -34,6 +34,7 @@ import { ManageContext } from './manageContext'
 import { keyOf, MAX_EXCLUDE, usePrefs } from './prefs'
 import type { ListId } from './prefs'
 import { mergeChunks, queryByKeys } from './invQuery'
+import { rowKeys } from './rowKeys'
 import { readShowEmpty, writeShowEmpty } from './showEmpty'
 import Watched from './Watched'
 import { CancelButton, ControlProvider, LoginControl, RequestButton, RequestsPanel } from './ControlUi'
@@ -886,11 +887,12 @@ function Detail({ detail, failed, actions }: { detail?: CraftDetailResponse; fai
 }
 
 function SubList({ title, word, items }: { title: string; word: string; items: SubItem[] }) {
+  const keys = rowKeys(items.map((s) => keyOf(s, s.label)))
   return (
     <div className="sublist">
       <h4>{title}</h4>
       {items.map((s, i) => (
-        <div className="subrow" key={i}>
+        <div className="subrow" key={keys[i]}>
           <Slot itemKey={keyOf(s, s.label)} label={s.label} size={s.size} px={32} note={`${word[0].toUpperCase() + word.slice(1)} in this craft`} noAmount />
           <div className="hl-text">
             <span className="name" title={plain(s.label)}>
@@ -1071,6 +1073,9 @@ function Inventory({
   const favAll = favRes?.items ?? []
   const res = favOnly ? (favKeys.length === 0 ? null : favRes) : inv.data
   const items = favOnly ? favAll.slice(start, start + pageSize) : (inv.data?.items ?? [])
+  // keyed by item, not by position: a new page must not reuse the previous page's tiles
+  const itemKeys = rowKeys(items.map((r) => r.item_key))
+  const pinnedKeys = rowKeys(pinnedRows.map((r) => r.item_key), 'p:')
   const changes = favOnly ? (favRes?.changes ?? {}) : (inv.data?.changes ?? {})
   const changeOf = (key: string) => changes[key] ?? null
   const total = favOnly ? favAll.length : (inv.data?.total ?? 0)
@@ -1302,7 +1307,7 @@ function Inventory({
               <h3 className="pin-title">
                 <StarMark /> Favourites
               </h3>
-              <div className={'slots' + (favPoll.stale ? ' inv-busy' : '')}>{pinnedRows.map((r, i) => slotOf(r, `p${i}`))}</div>
+              <div className={'slots' + (favPoll.stale ? ' inv-busy' : '')}>{pinnedRows.map((r, i) => slotOf(r, pinnedKeys[i]))}</div>
             </div>
           )}
           <div className={'slots' + (feed.stale ? ' inv-busy' : '')} ref={gridRef as React.RefObject<HTMLDivElement>}>
@@ -1311,8 +1316,7 @@ function Inventory({
                 <span className="slot s48" />
               </span>
             ) : (
-              // item_key is not unique within a snapshot (NBT variants share name:damage), so the row's position is part of the React key
-              items.map((r, i) => slotOf(r, `${i}`))
+              items.map((r, i) => slotOf(r, itemKeys[i]))
             )}
           </div>
         </>
@@ -1342,7 +1346,7 @@ function Inventory({
                   <StarMark /> Favourites
                 </th>
               </tr>
-              {pinnedRows.map((r, i) => rowOf(r, `p${i}`))}
+              {pinnedRows.map((r, i) => rowOf(r, pinnedKeys[i]))}
             </tbody>
           )}
           <tbody ref={gridRef as React.RefObject<HTMLTableSectionElement>}>
@@ -1358,7 +1362,7 @@ function Inventory({
                 <td />
               </tr>
             ) : (
-              items.map((r, i) => rowOf(r, `${i}`))
+              items.map((r, i) => rowOf(r, itemKeys[i]))
             )}
           </tbody>
         </table>
